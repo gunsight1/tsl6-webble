@@ -22,6 +22,7 @@ const F = {
   build: "secured", // the BUILDS entry picked in the list
   confirm: false,
   modId: "",
+  modIdLink: null,
   origPass: "",
   showAll: false,
   armed: false, armedUntil: 0,
@@ -109,7 +110,18 @@ async function runFlash(link) {
       onPage: (done, total, secs) => { F.done = done; say(`page ${done}/${total}  (${secs.toFixed(1)} s)`, `第 ${done}/${total} 页（${secs.toFixed(1)} 秒）`); },
     });
     say("Done. Unplug the module for 10 s and plug it in. Then connect again.", "完成。请拔下模块 10 秒后再插上，然后重新连接。", "ok");
-  } catch (e) { log(e.message, "bad"); say(e.message, e.message, "bad"); }
+  } catch (e) {
+    const diag = e && e.diagnostics;
+    if (diag && diag.attempts && diag.attempts.length) {
+      const last = diag.attempts[diag.attempts.length - 1];
+      log(
+        `diag ${e.code || diag.errorCode || "ERR"}: tries=${diag.attempts.length} chunks=${last.chunkCount}[${last.chunkLengths.join(",")}] write=${last.writeOk ? last.writeDurationMs + "ms" : "fail"} wait=${last.waitDurationMs ?? "n/a"}ms notifyDelta=${last.rawNotifyDelta} decoder=${last.decoderResult} checksumFail=${last.checksumFailed} unexpected=${last.unexpectedResponse} late=${diag.lateResponse}`,
+        "warn"
+      );
+    }
+    log(e.message, "bad");
+    say(e.message, e.message, "bad");
+  }
   try { await lock?.release(); } catch (_) { /* already released */ }
   F.busy = false; changed();
 }
@@ -168,7 +180,10 @@ function toggleRescue() {
 
 onBus("boot", ({ link, payload }) => {
   const s = decodeStatus(payload);
-  if (s.moduleId && !F.modId) F.modId = s.moduleId;
+  if (s.moduleId && (!F.modId || F.modIdLink !== link)) {
+    F.modId = s.moduleId;
+    F.modIdLink = link;
+  }
   changed();
   void runArmedFlash(link);
 });
@@ -181,7 +196,13 @@ onBus("status", p => {
   changed();
 });
 // A drop after the arming is the restart (it can come later than the 3 s wait in reconnectFast).
-onBus("conn", st => { if (F.armed && st && st.connected === false) F.restarting = true; changed(); });
+onBus("conn", st => {
+  if (st && st.connected === false) {
+    if (F.armed) F.restarting = true;
+    else { F.modId = ""; F.modIdLink = null; }
+  }
+  changed();
+});
 
 // ---------------------------------------------------------------- page
 function loadCss() {

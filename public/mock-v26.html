@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TSL6 Prepare Diagnostics v2.6 (Mock Only)</title>
+<style>
+  :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  body { margin: 0; padding: 20px; max-width: 1180px; margin-inline: auto; line-height: 1.5; }
+  .banner { background: #b45309; color: #fff; padding: 10px 14px; border-radius: 8px; font-weight: 600; margin-bottom: 16px; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 16px; }
+  button { padding: 8px 14px; border-radius: 6px; border: 1px solid #666; cursor: pointer; font-weight: 600; }
+  button.primary { background: #2563eb; color: #fff; border-color: #2563eb; }
+  .summary { padding: 10px 14px; border-radius: 8px; border: 1px solid #5554; margin-bottom: 16px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; margin-bottom: 18px; }
+  th, td { border: 1px solid #5554; padding: 8px; text-align: left; vertical-align: top; }
+  th { background: #8882; }
+  .ok { color: #16a34a; font-weight: 700; }
+  .bad { color: #dc2626; font-weight: 700; }
+  pre { background: #111827; color: #e5e7eb; padding: 12px; border-radius: 8px; overflow: auto; max-height: 360px; font-size: 12px; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+</style>
+</head>
+<body>
+  <div class="banner" id="bleGuardBanner">MOCK-ONLY DIAGNOSTIC MODE · Real Web Bluetooth (navigator.bluetooth) is hard-blocked on this page.</div>
+  <h1>TSL6 Prepare Diagnostics v2.6 (Bootloader V1.0.00 / 18B Mock)</h1>
+  <p>독립 상태 머신 Mock과 72페이지 합성 데이터로 <code>TEST-01</code>~<code>TEST-08</code>을 자동 검증합니다. Mock 통과는 웹앱 진단·오류 처리 검증일 뿐 실물 부트로더 동작 근거가 아닙니다.</p>
+  <div class="toolbar">
+    <button class="primary" id="btnRunAll" type="button">Run All 8 Scenarios</button>
+    <button id="btnDownload" type="button" disabled>Download Diagnostics JSON</button>
+    <a href="./#firmware" style="margin-left:auto">Open Main Web App (#firmware)</a>
+  </div>
+  <div class="summary" id="summary">실행 준비 중...</div>
+  <table>
+    <thead>
+      <tr>
+        <th>ID</th>
+        <th>시나리오</th>
+        <th>모듈 내부 상태 (Ground Truth)</th>
+        <th>웹앱 관측 상태 &amp; 진단 지표</th>
+        <th>기대 / 실제</th>
+        <th>판정</th>
+      </tr>
+    </thead>
+    <tbody id="resultsBody"></tbody>
+  </table>
+  <h2>JSON Output Preview</h2>
+  <pre id="jsonOut"></pre>
+
+  <script>
+    // Hard-block real Web Bluetooth access before loading any ES module on this mock-only page.
+    (function blockRealWebBluetooth() {
+      const blocked = Object.freeze({
+        requestDevice() { throw new Error("BLOCKED: Real Web Bluetooth is disabled on mock-v26.html"); },
+        getAvailability() { return Promise.resolve(false); },
+      });
+      try {
+        Object.defineProperty(navigator, "bluetooth", { value: blocked, configurable: false });
+      } catch (_) {
+        try { navigator.bluetooth = blocked; } catch (_) {}
+      }
+      window.__TSL6_BLE_BLOCKED__ = true;
+    })();
+  </script>
+  <script type="module" src="app/mock-v26-page.js"></script>
+</body>
+</html>

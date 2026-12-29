@@ -38,8 +38,22 @@ definePage("log", () => {
       device: S.link ? S.link.name : null,
       note: "BLE password bytes are masked (** / 0x2A).",
       status: st ? { length: st.length, hex: hex(st, " "), decoded: { ...decodeStatus(st), uid14: undefined, blePassword: undefined }, settings: decodeSettings(st) } : null,
+      diagnostics: S.link && typeof S.link.getDiagnostics === "function" ? S.link.getDiagnostics() : [],
       log: S.logLines.map(l => `${l.t.toISOString()} ${redactLine(l.msg)}`),
     }, null, 1);
+  }
+  function diagnosticsOnly() {
+    return JSON.stringify({
+      app: "tsl6-web-app",
+      schema: "tsl6-prepare-diagnostics-v2.6",
+      build: APP_BUILD,
+      time: new Date().toISOString(),
+      mock: S.mock,
+      hwType: S.hwType,
+      device: S.link ? S.link.name : null,
+      rawNotificationCount: S.link ? (S.link.rawCount ?? 0) : 0,
+      requests: S.link && typeof S.link.getDiagnostics === "function" ? S.link.getDiagnostics() : [],
+    }, null, 2);
   }
   const el = h("div", { class: "page" },
     section(null,
@@ -58,7 +72,8 @@ definePage("log", () => {
           try { await navigator.clipboard.writeText(capture()); toast(L("Copied", "已复制"), "ok"); }
           catch { toast(L("Clipboard blocked. Use Download.", "无法复制，请下载"), "warn"); }
         }, { kind: "primary" }),
-        btn({ en: "Download", zh: "下载" }, () => download(`tsl6-capture-${Date.now()}.json`, capture()))))));
+        btn({ en: "Download", zh: "下载" }, () => download(`tsl6-capture-${Date.now()}.json`, capture())),
+        btn({ en: "Download diagnostics JSON", zh: "下载诊断 JSON" }, () => download(`tsl6-diagnostics-${Date.now()}.json`, diagnosticsOnly()))))));
 
   const offs = [];
   return {

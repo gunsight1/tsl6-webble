@@ -62,6 +62,7 @@ function store(key, val) {
 }
 
 // Common link API. Subclasses supply open(), close(), rawWrite(bytes) and call this.receive(bytes).
+const DIAG_MAX = 500;
 export class LinkBase extends EventTarget {
   constructor() {
     super();
@@ -71,8 +72,21 @@ export class LinkBase extends EventTarget {
     this.status = null;          // last status payload (A0/A1/A3 reply)
     this.boot = null;            // last bootloader status (boot mode); status is null then
     this.authed = false;         // true after A8 01
+    this.rawCount = 0;
     this.chunk = +store("tsl6.chunk") || platformChunk();
-    this.decoder = new Decoder(f => this.log(`bad checksum, frame dropped: ${hex(f, " ")}`, "warn"));
+    this.diagnostics = [];
+    this.lastRequestDiag = null;
+    this._diagSeq = 0;
+    this._activeReq = null;
+    this._lateTrackers = [];
+    this.decoder = new Decoder(f => {
+      this.log(`bad checksum, frame dropped: ${hex(f, " ")}`, "warn");
+      if (this._activeReq) {
+        this._activeReq.checksumFailed = true;
+        this._activeReq.checksumFailCount++;
+        this._activeReq.decoderResult = "checksum_error";
+      }
+    });
     this.waiters = [];
     this.queue = Promise.resolve();
     this.verbose = true;
@@ -80,12 +94,32 @@ export class LinkBase extends EventTarget {
   log(msg, cls = "") { this.dispatchEvent(new CustomEvent("log", { detail: { msg, cls, t: new Date() } })); }
   emit(type, detail) { this.dispatchEvent(new CustomEvent(type, { detail })); }
   on(type, fn) { const h = e => fn(e.detail); this.addEventListener(type, h); return () => this.removeEventListener(type, h); }
+  getDiagnostics() { return this.diagnostics.map(d => structuredClone(d)); }
+  clearDiagnostics() { this.diagnostics.length = 0; this.lastRequestDiag = null; }
 
-  receive(bytes) {
-    for (const fr of this.decoder.feed(bytes)) this.onFrame(fr);
+  recordRawNotify(byteLength, nowMs = Date.now()) {
+    this.rawCount++;
+    if (this._activeReq) {
+      this._activeReq.notifyTimestampsMs.push(nowMs);
+      this._activeReq.notifyByteLengths.push(byteLength);
+      this._activeReq.rawNotifyAfter = this.rawCount;
+    }
   }
 
-  onFrame(fr) {
+  receive(bytes, { counted = false } = {}) {
+    const nowMs = Date.now();
+    if (!counted) this.recordRawNotify(bytes.length, nowMs);
+    const badBefore = this._activeReq ? this._activeReq.checksumFailCount : 0;
+    const frames = this.decoder.feed(bytes, nowMs);
+    if (frames.length === 0 && this._activeReq) {
+      if (this._activeReq.checksumFailCount === badBefore && this._activeReq.decoderResult === "none") {
+        this._activeReq.decoderResult = "no_frame";
+      }
+    }
+    for (const fr of frames) this.onFrame(fr, nowMs);
+  }
+
+  onFrame(fr, nowMs = Date.now()) {
     // B0/C0 are streams; 57 is one reply per flash page.
     if (this.verbose && fr.cmd !== 0xb0 && fr.cmd !== 0xc0 && fr.cmd !== 0x57) this.log(`rx ${fr.cmd.toString(16).toUpperCase()} (${fr.payload.length}) ${hex(fr.payload, " ")}`);
     if (fr.cmd === 0xa8) {
@@ -106,9 +140,52 @@ export class LinkBase extends EventTarget {
       if (!isBlankStatus(fr.payload) && !this.authed) { this.authed = true; this.emit("auth", { ok: true }); }
       this.emit("status", fr.payload);
     }
+    let matchedWaiter = null;
     for (let i = 0; i < this.waiters.length; i++) {
       const w = this.waiters[i];
-      if (w.cmds.includes(fr.cmd) && (!w.accept || w.accept(fr))) { this.waiters.splice(i, 1); w.resolve(fr); break; }
+      if (w.cmds.includes(fr.cmd) && (!w.accept || w.accept(fr))) {
+        this.waiters.splice(i, 1);
+        matchedWaiter = w;
+        if (this._activeReq && this._activeReq.waiter === w) {
+          this._activeReq.decoderResult = "matched";
+          this._activeReq.replyMs = nowMs;
+          this._activeReq.replyPayloadHex = hex(fr.payload);
+        }
+        w.resolve(fr);
+        break;
+      }
+    }
+    if (!matchedWaiter) {
+      // Check if this is a late response for a previously timed-out request.
+      this._lateTrackers = this._lateTrackers.filter(t => nowMs - t.timedOutAt <= t.lateWindowMs);
+      let matchedLate = false;
+      for (let i = 0; i < this._lateTrackers.length; i++) {
+        const t = this._lateTrackers[i];
+        if (t.cmds.includes(fr.cmd) && (!t.accept || t.accept(fr))) {
+          this._lateTrackers.splice(i, 1);
+          matchedLate = true;
+          const delayMs = nowMs - t.timedOutAt;
+          t.attempt.lateResponse = true;
+          t.attempt.lateResponseMs = nowMs;
+          t.attempt.lateDelayAfterTimeoutMs = delayMs;
+          t.attempt.latePayloadHex = hex(fr.payload);
+          t.reqDiag.lateResponse = true;
+          t.reqDiag.lateResponseMs = nowMs;
+          t.reqDiag.lateDelayAfterTimeoutMs = delayMs;
+          t.reqDiag.latePayloadHex = hex(fr.payload);
+          this.log(`${fr.cmd.toString(16).toUpperCase()}: late reply after timeout (+${delayMs} ms, payload ${hex(fr.payload) || "empty"})`, "warn");
+          this.emit("late-reply", { diag: t.reqDiag, attempt: t.attempt, frame: fr, delayAfterTimeoutMs: delayMs });
+          break;
+        }
+      }
+      if (!matchedLate && this._activeReq) {
+        this._activeReq.unexpectedResponse = true;
+        this._activeReq.unexpectedCmds.push(fr.cmd);
+        this._activeReq.unexpectedPayloads.push(hex(fr.payload));
+        if (this._activeReq.decoderResult === "none" || this._activeReq.decoderResult === "no_frame") {
+          this._activeReq.decoderResult = "unexpected_frame";
+        }
+      }
     }
     this.emit("frame", fr);
     this.emit(`frame:${fr.cmd}`, fr);
@@ -117,38 +194,165 @@ export class LinkBase extends EventTarget {
   setChunk(n) { this.chunk = n; store("tsl6.chunk", String(n)); }
 
   // Frames go out one at a time, in order.
-  send(cmd, payload = new Uint8Array(0)) {
+  send(cmd, payload = new Uint8Array(0), diag = null) {
     const frame = encode(cmd, payload);
-    const job = this.queue.then(() => this.writeFrame(frame));
+    const job = this.queue.then(() => this.writeFrame(frame, diag));
     this.queue = job.catch(() => {});
     return job;
   }
 
-  async writeFrame(frame) {
-    if (!this.connected) throw new Error("not connected");
+  async writeFrame(frame, diag = null) {
+    if (!this.connected) {
+      const e = new Error("not connected");
+      e.code = "BLE_DISCONNECTED";
+      if (diag) { diag.writeOk = false; diag.writeError = e.message; diag.disconnected = true; }
+      throw e;
+    }
+    if (diag && diag.txStartMs == null) diag.txStartMs = Date.now();
+    if (diag) diag.configuredChunk = this.chunk;
     if (this.verbose && frame[2] !== 0xb0 && frame[2] !== 0xd0 && frame[2] !== 0x57) this.log(`tx ${hex(frame, " ")}`);
     try {
-      for (let i = 0; i < frame.length; i += this.chunk) await this.rawWrite(frame.slice(i, i + this.chunk));
+      for (let i = 0; i < frame.length; i += this.chunk) {
+        const part = frame.slice(i, i + this.chunk);
+        if (diag) { diag.chunkCount++; diag.chunkLengths.push(part.length); }
+        await this.rawWrite(part);
+      }
+      if (diag) {
+        diag.writeDoneMs = Date.now();
+        diag.writeDurationMs = diag.writeDoneMs - diag.txStartMs;
+        diag.writeOk = true;
+      }
     } catch (e) {
-      if (!this.connected || this.chunk <= SAFE_CHUNK) throw e;
+      if (!this.connected || this.chunk <= SAFE_CHUNK) {
+        const code = !this.connected ? "BLE_DISCONNECTED" : "BLE_WRITE_FAILED";
+        e.code = code;
+        if (diag) {
+          diag.writeDoneMs = Date.now();
+          diag.writeDurationMs = diag.writeDoneMs - diag.txStartMs;
+          diag.writeOk = false;
+          diag.writeError = e.message;
+          if (!this.connected) diag.disconnected = true;
+        }
+        throw e;
+      }
+      if (diag) diag.fallbacks.push({ from: this.chunk, to: SAFE_CHUNK, error: e.message, atMs: Date.now() });
       this.log(`write failed (${e.message}): bytes per write ${this.chunk} -> ${SAFE_CHUNK}`, "warn");
       this.setChunk(SAFE_CHUNK);
       await sleep(600); // let the module's parser time out (500 ms) before the full resend
-      return this.writeFrame(frame);
+      return this.writeFrame(frame, diag);
     }
   }
 
   // Send and wait for a reply frame. Resolves with {cmd, payload} or null after all tries.
-  async request(cmd, payload = new Uint8Array(0), { timeout = 2000, tries = 1, reply = [cmd], accept = null } = {}) {
+  async request(cmd, payload = new Uint8Array(0), { timeout = 2000, tries = 1, reply = [cmd], accept = null, lateWindowMs = 5000 } = {}) {
+    const reqDiag = {
+      id: ++this._diagSeq,
+      cmd,
+      cmdHex: "0x" + cmd.toString(16).toUpperCase().padStart(2, "0"),
+      frameLength: 6 + payload.length,
+      timeoutMs: timeout,
+      maxTries: tries,
+      startedAtMs: Date.now(),
+      finishedAtMs: null,
+      attempts: [],
+      outcome: "pending",
+      errorCode: null,
+      lateResponse: false,
+      lateResponseMs: null,
+      lateDelayAfterTimeoutMs: null,
+      latePayloadHex: null,
+    };
+    const recordDiag = () => {
+      reqDiag.finishedAtMs = Date.now();
+      this.lastRequestDiag = reqDiag;
+      this.diagnostics.push(reqDiag);
+      if (this.diagnostics.length > DIAG_MAX) this.diagnostics.splice(0, this.diagnostics.length - DIAG_MAX);
+    };
+
     for (let a = 1; a <= tries; a++) {
       let w;
-      const got = new Promise(resolve => { w = { cmds: reply, accept, resolve }; this.waiters.push(w); });
-      await this.send(cmd, payload);
+      const got = new Promise(resolve => { w = { cmds: reply, accept, resolve, disconnected: false }; this.waiters.push(w); });
+      const att = {
+        attempt: a,
+        txStartMs: null,
+        writeDoneMs: null,
+        writeDurationMs: null,
+        writeOk: null,
+        writeError: null,
+        configuredChunk: this.chunk,
+        chunkCount: 0,
+        chunkLengths: [],
+        fallbacks: [],
+        waitStartMs: null,
+        waitDurationMs: null,
+        rawNotifyBefore: this.rawCount,
+        rawNotifyAfter: this.rawCount,
+        rawNotifyDelta: 0,
+        notifyTimestampsMs: [],
+        notifyByteLengths: [],
+        decoderResult: "none",
+        checksumFailed: false,
+        checksumFailCount: 0,
+        unexpectedResponse: false,
+        unexpectedCmds: [],
+        unexpectedPayloads: [],
+        lateResponse: false,
+        lateResponseMs: null,
+        lateDelayAfterTimeoutMs: null,
+        latePayloadHex: null,
+        replyMs: null,
+        replyPayloadHex: null,
+        disconnected: false,
+        waiter: w,
+      };
+      reqDiag.attempts.push(att);
+      this._activeReq = att;
+      try {
+        await this.send(cmd, payload, att);
+      } catch (e) {
+        this.waiters = this.waiters.filter(x => x !== w);
+        att.waiter = undefined;
+        att.rawNotifyAfter = this.rawCount;
+        att.rawNotifyDelta = att.rawNotifyAfter - att.rawNotifyBefore;
+        this._activeReq = null;
+        reqDiag.outcome = e.code === "BLE_DISCONNECTED" ? "disconnected" : "write_failed";
+        reqDiag.errorCode = e.code || "BLE_WRITE_FAILED";
+        recordDiag();
+        e.diagnostics = reqDiag;
+        throw e;
+      }
+      att.waitStartMs = Date.now();
       const res = await Promise.race([got, sleep(timeout).then(() => null)]);
-      if (res) return res;
+      const endMs = Date.now();
+      att.waitDurationMs = endMs - att.waitStartMs;
+      att.rawNotifyAfter = this.rawCount;
+      att.rawNotifyDelta = att.rawNotifyAfter - att.rawNotifyBefore;
+      att.waiter = undefined;
+      this._activeReq = null;
+      if (res) {
+        reqDiag.outcome = "ok";
+        reqDiag.errorCode = null;
+        recordDiag();
+        return res;
+      }
       this.waiters = this.waiters.filter(x => x !== w);
+      if (w.disconnected || !this.connected) {
+        att.disconnected = true;
+        reqDiag.outcome = "disconnected";
+        reqDiag.errorCode = "BLE_DISCONNECTED";
+        this.log(`${cmd.toString(16).toUpperCase()}: disconnected while waiting for reply (try ${a}/${tries}; notifications so far: ${this.rawCount})`, "warn");
+        recordDiag();
+        return null;
+      }
+      if (lateWindowMs > 0) {
+        this._lateTrackers.push({ cmds: reply, accept, timedOutAt: endMs, lateWindowMs, attempt: att, reqDiag });
+      }
       if (tries > 1) this.log(`${cmd.toString(16).toUpperCase()}: no reply (try ${a}/${tries}; notifications so far: ${this.rawCount ?? "n/a"})`, "warn");
     }
+    const hadInvalid = reqDiag.attempts.some(a => a.checksumFailed || a.unexpectedResponse || (a.rawNotifyDelta > 0 && a.decoderResult !== "matched"));
+    reqDiag.outcome = reqDiag.lateResponse ? "late_response" : hadInvalid ? "invalid_response" : "timeout";
+    reqDiag.errorCode = reqDiag.lateResponse ? "LATE_RESPONSE" : hadInvalid ? "INVALID_RESPONSE" : "TIMEOUT";
+    recordDiag();
     return null;
   }
 
@@ -180,7 +384,7 @@ export class LinkBase extends EventTarget {
     this.authed = false;
     this.status = null;
     this.boot = null;
-    for (const w of this.waiters.splice(0)) w.resolve(null);
+    for (const w of this.waiters.splice(0)) { w.disconnected = true; w.resolve(null); }
     this.emit("state", { connected: false });
   }
 }
@@ -220,10 +424,10 @@ export class WebLink extends LinkBase {
       // The browser can hand the same characteristic object to a later link. Only the current link reads it.
       if (this.retired || e.target !== this.chr) return;
       const v = e.target.value;
-      this.rawCount++;
       const bytes = v && v.buffer ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength) : new Uint8Array(v || []);
+      this.recordRawNotify(bytes.length);
       if (this.rawCount <= 3) this.log(`notify #${this.rawCount}: ${bytes.length} bytes`);
-      this.receive(bytes);
+      this.receive(bytes, { counted: true });
     });
     await this.chr.startNotifications();
     this.log("notifications started");
