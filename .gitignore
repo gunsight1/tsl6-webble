@@ -2,3 +2,9 @@
 public/runtime-nokey.bin
 public/runtime-prompt.bin
 public/runtime-prompt-v1.bin
+
+# Local OS metadata & handoff archives
+.DS_Store
+tsl6-webble__*handoff*.zip
+tsl6-webble__*kit.zip
+tsl6-webble__*kit/
