@@ -1,8 +1,23 @@
-// Log and capture: every frame in and out, plus a capture file for car tests.
+// Log and capture: every frame in and out, plus a capture file for car tests and sanitized diagnostics export.
 import { h, L, section, btn, toast, clear, download, fmtTime } from "../ui.js";
 import { S, definePage, onBus } from "../app.js";
+import { sanitizeDiagnosticsExport } from "../ble.js";
 import { decodeStatus, decodeSettings, hex } from "../../lib/tsl6-settings.js";
 import { APP_BUILD } from "./me.js";
+
+export function buildDiagnosticsExport(link = S.link, opts = {}) {
+  const requests = link && typeof link.getDiagnostics === "function" ? link.getDiagnostics() : [];
+  return sanitizeDiagnosticsExport(requests, {
+    app: "tsl6-web-app",
+    schema: "tsl6-prepare-diagnostics-v2.7.1",
+    build: APP_BUILD,
+    mock: Boolean(S.mock),
+    hwType: S.hwType,
+    rawNotificationCount: link && typeof link.rawCount === "number" ? link.rawCount : "unobserved",
+    connection: link && link.connDiag ? link.connDiag : null,
+    ...opts,
+  });
+}
 
 definePage("log", () => {
   const pre = h("pre", { class: "log" });
@@ -38,22 +53,12 @@ definePage("log", () => {
       device: S.link ? S.link.name : null,
       note: "BLE password bytes are masked (** / 0x2A).",
       status: st ? { length: st.length, hex: hex(st, " "), decoded: { ...decodeStatus(st), uid14: undefined, blePassword: undefined }, settings: decodeSettings(st) } : null,
-      diagnostics: S.link && typeof S.link.getDiagnostics === "function" ? S.link.getDiagnostics() : [],
+      diagnostics: buildDiagnosticsExport(S.link).requests,
       log: S.logLines.map(l => `${l.t.toISOString()} ${redactLine(l.msg)}`),
     }, null, 1);
   }
   function diagnosticsOnly() {
-    return JSON.stringify({
-      app: "tsl6-web-app",
-      schema: "tsl6-prepare-diagnostics-v2.6",
-      build: APP_BUILD,
-      time: new Date().toISOString(),
-      mock: S.mock,
-      hwType: S.hwType,
-      device: S.link ? S.link.name : null,
-      rawNotificationCount: S.link ? (S.link.rawCount ?? 0) : 0,
-      requests: S.link && typeof S.link.getDiagnostics === "function" ? S.link.getDiagnostics() : [],
-    }, null, 2);
+    return JSON.stringify(buildDiagnosticsExport(S.link), null, 2);
   }
   const el = h("div", { class: "page" },
     section(null,
@@ -65,8 +70,8 @@ definePage("log", () => {
       pre),
     section({ en: "Capture", zh: "抓包" }, h("div", { class: "form" },
       h("p", { style: { margin: 0 } }, L(
-        "A capture holds the last status and this log. It contains your module ID and VIN. Do not post it in public.",
-        "抓包包含最新状态与日志，其中有模块ID与车架号，请勿公开发布。")),
+        "A capture holds the last status and this log. It contains your module ID and VIN. Do not post it in public. Diagnostics JSON excludes device ID, MAC, VIN, password, and raw TX/RX payloads.",
+        "抓包包含最新状态与日志，其中有模块ID与车架号，请勿公开发布。诊断 JSON 不包含设备ID、MAC、VIN、密码及原始收发正文。")),
       h("div", { class: "tools wrap" },
         btn({ en: "Copy capture", zh: "复制抓包" }, async () => {
           try { await navigator.clipboard.writeText(capture()); toast(L("Copied", "已复制"), "ok"); }

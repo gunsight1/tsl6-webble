@@ -1,5 +1,5 @@
 // App core: state, router, connection, password flow and the command gate.
-import { WebLink, SVC } from "./ble.js";
+import { WebLink, SVC, CONN_STATES } from "./ble.js";
 import { ScrlLink, GattTransport, isH2Name } from "./scrl-link.js";
 import { H2_TYPE } from "../lib/h2-menus.js";
 import { UUIDS as H2_UUIDS } from "../lib/scrl.js";
@@ -18,6 +18,13 @@ export const S = {
   mock: false,
   status: null,              // last status payload
   boot: null,                // last bootloader status (module in boot mode), else null
+  connecting: false,
+  authRequired: false,
+  connState: CONN_STATES.DISCONNECTED,
+  connError: null,           // { step, message, atMs } | null
+  lastStatusAt: null,
+  lastStatusKind: null,      // "runtime" | "bootloader" | null
+  lastStatusLength: null,
   hwType: pref("hwType", 6), // the runtime sends 0 in byte 0; the vendor gets the type from its server
   prefs: {
     allowDrive: pref("allowDrive", false),       // motor off, ESP off, service mode, raw CAN send
@@ -28,6 +35,31 @@ export const S = {
   funlist: null,
   logLines: [],
 };
+export { CONN_STATES };
+export function isLinkConnected(link = S.link) {
+  if (!link || link.retired) return false;
+  if (typeof link.isBleConnected === "function") return link.isBleConnected();
+  if (link.device && link.device.gatt && typeof link.device.gatt.connected === "boolean") {
+    return Boolean(link.connected && link.device.gatt.connected);
+  }
+  return Boolean(link.connected);
+}
+export function getConnectionState() {
+  if (S.connecting) return CONN_STATES.CONNECTING;
+  const link = S.link;
+  if (isLinkConnected(link)) {
+    if (S.boot || link.boot) return CONN_STATES.CONNECTED_BOOTLOADER;
+    if (S.authRequired || (S.status && S.blank && !link.authed)) return CONN_STATES.AUTH_REQUIRED;
+    if (S.status || link.status || link.kind === "h2") return CONN_STATES.CONNECTED_RUNTIME;
+    return CONN_STATES.CONNECTED_WAITING_STATUS;
+  }
+  if (S.connError) return CONN_STATES.CONNECTION_ERROR;
+  return CONN_STATES.DISCONNECTED;
+}
+function syncConnState() {
+  S.connState = getConnectionState();
+  return S.connState;
+}
 export function savePref(k, v) { S.prefs[k] = v; setPref(k, v); }
 export function setHwType(t) { S.hwType = t; setPref("hwType", t); }
 // True while the link is an H2 board. The app then uses device type H2_TYPE: the pages show only what the board has.
@@ -172,10 +204,16 @@ function wireLink(link) {
   link.on("status", p => {
     S.status = p;
     S.boot = null;
+    S.connError = null;
+    S.lastStatusAt = Date.now();
+    S.lastStatusKind = "runtime";
+    S.lastStatusLength = p ? p.length : null;
     // A status read before the password has bytes 18-39 = 0 (runtime V1.0.00).
     let blank = p.length >= 40;
     for (let i = 18; i < 40 && blank; i++) if (p[i] !== 0) blank = false;
     S.blank = blank;
+    S.authRequired = Boolean(blank && !link.authed);
+    syncConnState();
     bus.dispatchEvent(new CustomEvent("status", { detail: p }));
     updateChip();
     if (blank && !link.authed) askPassword("asked");
@@ -184,6 +222,13 @@ function wireLink(link) {
   link.on("boot", p => {
     S.status = null;
     S.boot = p;
+    S.blank = false;
+    S.authRequired = false;
+    S.connError = null;
+    S.lastStatusAt = Date.now();
+    S.lastStatusKind = "bootloader";
+    S.lastStatusLength = p ? p.length : null;
+    syncConnState();
     bus.dispatchEvent(new CustomEvent("boot", { detail: { link, payload: p } }));
     updateChip();
     if (PAGES.firmware && !stack.some(x => x.id === "firmware")) {
@@ -191,8 +236,19 @@ function wireLink(link) {
       go("firmware");
     }
   });
-  link.on("password", () => { updateChip(); askPassword("asked"); });
-  link.on("auth", () => updateChip());
+  link.on("password", () => {
+    S.authRequired = true;
+    syncConnState();
+    bus.dispatchEvent(new CustomEvent("auth", { detail: { ok: false, asked: true } }));
+    updateChip();
+    askPassword("asked");
+  });
+  link.on("auth", ev => {
+    S.authRequired = !(ev && ev.ok);
+    syncConnState();
+    bus.dispatchEvent(new CustomEvent("auth", { detail: ev }));
+    updateChip();
+  });
   // H2 board: its state for the board rows, and the pairing hint (the phone asks for the passkey, not this app).
   link.on("board", b => bus.dispatchEvent(new CustomEvent("board", { detail: b })));
   link.on("capture", r => bus.dispatchEvent(new CustomEvent("capture", { detail: r })));
@@ -200,11 +256,28 @@ function wireLink(link) {
     "等待安全连接。如手机要求配对码，请输入模块标签上的6位数字。"), "warn", 6000));
   link.on("frame", fr => bus.dispatchEvent(new CustomEvent("frame", { detail: fr })));
   link.on("state", st => {
-    if (!st.connected) { S.status = null; S.boot = null; }
+    if (st && st.connecting) {
+      S.connecting = true;
+      S.connError = null;
+    } else if (st && st.connected) {
+      S.connecting = false;
+      S.connError = null;
+    } else {
+      S.connecting = false;
+      S.status = null;
+      S.boot = null;
+      S.blank = false;
+      S.authRequired = false;
+      S.lastStatusAt = null;
+      S.lastStatusKind = null;
+      S.lastStatusLength = null;
+      if (st && st.error) S.connError = { step: st.errorStep || "connect", message: st.error, atMs: Date.now() };
+    }
     // The device type follows the link: H2_TYPE for a board, else the type that the user chose for the TSL6.
     // A TSL6 link keeps the type in memory: the stored pref can be stale when storage is blocked.
     S.hwType = st.connected && link.kind === "h2" ? H2_TYPE : S.hwType === H2_TYPE ? pref("hwType", 6) : S.hwType;
-    bus.dispatchEvent(new CustomEvent("conn", { detail: st }));
+    syncConnState();
+    bus.dispatchEvent(new CustomEvent("conn", { detail: { ...st, connState: S.connState } }));
     renderTop();
   });
 }
@@ -221,22 +294,32 @@ async function hasH2Service(device) {
 }
 
 export async function connect({ all = false } = {}) {
-  if (S.link && S.link.connected) return;
+  if (isLinkConnected(S.link)) return;
   // After a firmware update the board restarts, and its link connects again by itself. A second link would
   // fight with it.
   if (S.link && S.link.updating) { toast(L("The board restarts after the update. The app connects again by itself.", "模块更新后正在重启，应用会自动重新连接。"), "warn", 3500); return; }
   let link = S.link, device = null;
+  S.connecting = true;
+  S.connError = null;
+  syncConnState();
+  bus.dispatchEvent(new CustomEvent("conn", { detail: { connecting: true, connState: S.connState } }));
   try {
     if (!S.mock) {
+      const tPick = Date.now();
       device = await pickDevice(all);
+      const pickMs = Date.now() - tPick;
       const h2 = isH2Name(device.name) || (!/^(TSL|FFKJ)/.test(device.name || "") && await hasH2Service(device));
       link = h2 ? new ScrlLink(new GattTransport(device)) : new WebLink();
       if (S.link && S.link.retire) S.link.retire();
       S.link = link;
       wireLink(link);
+      if (typeof link.recordConnStep === "function") link.recordConnStep("device_select", { ok: true, durationMs: pickMs });
     }
     await link.open({ all, device });
+    S.connecting = false;
+    syncConnState();
     const st = await link.readStatus();
+    syncConnState();
     if (!st) {
       log("no status reply after connect: the module sent nothing back", "bad");
       toast(L("The module does not answer. See Device > Log and capture.", "模块无应答，请查看「设备 > 日志与抓包」"), "bad", 4000);
@@ -244,8 +327,17 @@ export async function connect({ all = false } = {}) {
     // A board with the TSL6 engine link has the gauge stream too (firmware 0.6.0).
     if (S.prefs.autoGauge && S.hwType && !S.blank && !link.boot && (link.kind !== "h2" || link.engineLink)) go("gauge");
   } catch (e) {
-    if (e && e.name === "NotFoundError") return; // user closed the chooser
-    log(`connect failed: ${e.name || ""} ${e.message}`, "bad");
+    S.connecting = false;
+    if (e && e.name === "NotFoundError") {
+      syncConnState();
+      bus.dispatchEvent(new CustomEvent("conn", { detail: { connected: false, connState: S.connState } }));
+      return; // user closed the chooser
+    }
+    S.connError = { step: e?.connStep || "connect", message: e?.message || String(e), atMs: Date.now() };
+    syncConnState();
+    bus.dispatchEvent(new CustomEvent("conn", { detail: { connected: false, error: S.connError.message, errorStep: S.connError.step, connState: S.connState } }));
+    renderTop();
+    log(`connect failed (${S.connError.step}): ${e.name || ""} ${e.message}`, "bad");
     if (e && e.pairing) {
       // The board dropped the link, or the pairing did not finish. The reasons need more than a toast.
       if (link && link.close) link.close();
@@ -337,9 +429,14 @@ window.addEventListener("popstate", () => { if (stack.length > 1) back(); });
 // The link chip: its text and lamp class from the current link state.
 function chipState() {
   const link = S.link;
-  const on = !!(link && link.connected);
-  if (on && link.boot) return { text: L("Boot mode", "升级模式"), dot: "dot warn" };
-  return { text: !on ? L("Not connected", "未连接") : !link.authed ? L("Password needed", "需要密码") : link.name, dot: "dot" + (on ? (link.authed ? " on" : " warn") : "") };
+  const st = getConnectionState();
+  if (st === CONN_STATES.CONNECTING) return { text: L("Connecting...", "连接中..."), dot: "dot warn" };
+  if (st === CONN_STATES.CONNECTED_BOOTLOADER) return { text: L("Boot mode", "升级模式"), dot: "dot warn" };
+  if (st === CONN_STATES.CONNECTED_WAITING_STATUS) return { text: L("Connected (waiting status)", "已连接（等待状态）"), dot: "dot warn" };
+  if (st === CONN_STATES.AUTH_REQUIRED) return { text: L("Password needed", "需要密码"), dot: "dot warn" };
+  if (st === CONN_STATES.CONNECTED_RUNTIME) return { text: link && !link.authed ? L("Password needed", "需要密码") : (link ? link.name : L("Connected", "已连接")), dot: "dot" + (link && link.authed ? " on" : " warn") };
+  if (st === CONN_STATES.CONNECTION_ERROR) return { text: L("Connection error", "连接错误"), dot: "dot" };
+  return { text: L("Not connected", "未连接"), dot: "dot" };
 }
 // Status and auth frames change only the chip. Rebuilding the whole bar on each frame lost focus and taps.
 function updateChip() {

@@ -1,12 +1,13 @@
 // Device tab: the hardware and its upkeep. Connection, the module or board, firmware, data files, maintenance,
 // advanced tools and preferences. The tool rows come from tools.js and keep their data-id "tool-<id>".
-import { h, L, toast, confirmBox, clear, toggle, icon, chooseOption, getLang, setLang, helpButton } from "../ui.js";
-import { S, definePage, onBus, ask, savePref, setHwType, connect, disconnect, askPassword, go, isH2 } from "../app.js";
+import { h, L, toast, confirmBox, clear, toggle, icon, chooseOption, getLang, setLang, helpButton, fmtTime } from "../ui.js";
+import { S, CONN_STATES, getConnectionState, isLinkConnected, definePage, onBus, ask, savePref, setHwType, connect, disconnect, askPassword, go, isH2 } from "../app.js";
 import { toolRows, toolGroup, offNote } from "./tools.js";
 import { CHUNK_STEPS, resetReasonName, boardName, boardOf, CAN_NAMES } from "../../lib/scrl.js";
 const linkInfo = () => (S.link && S.link.board ? S.link.board.info : null);
 import { WebLink, platformChunk, SAFE_CHUNK } from "../ble.js";
-import { meInfo, buildA5, ROW_BY_ID } from "../../lib/tsl6-status.js";
+import { meInfo, buildA5, ROW_BY_ID, formatVersion } from "../../lib/tsl6-status.js";
+import { decodeStatus } from "../../lib/tsl6-settings.js";
 import { boardUpdate, latestRelease, checkRelease } from "../board-release.js";
 
 export const APP_BUILD = "2026-11-18";
@@ -19,9 +20,12 @@ definePage("me", () => {
   const chev = () => h("span", { class: "chev" }, icon("chevron-right", 18));
   const grp = (...kids) => h("section", { class: "grp" }, kids);
   // Mono only for IDs (hex, MAC, VIN); versions and dates use the text face.
-  const infoRow = (en, zh, value, first, mono = false) => h("div", { class: "li" + (first ? " first" : "") },
-    h("div", { class: "li-text" }, h("div", { class: "li-title" }, h("span", null, L(en, zh)))),
-    h("span", { class: "kv" + (mono ? " mono" : "") }, value || "—"));
+  const infoRow = (en, zh, value, first, mono = false, dataId = null) => {
+    const kv = h("span", { class: "kv" + (mono ? " mono" : ""), ...(dataId ? { "data-id": dataId } : {}) }, value || "—");
+    return h("div", { class: "li" + (first ? " first" : "") },
+      h("div", { class: "li-text" }, h("div", { class: "li-title" }, h("span", null, L(en, zh)))),
+      kv);
+  };
   // A long value (a list) goes under its label, so the label does not wrap.
   const stackRow = (en, zh, value) => h("div", { class: "li stack" },
     h("div", { class: "li-text" }, h("div", { class: "li-title" }, h("span", null, L(en, zh))), h("div", { class: "li-sub kv-sub" }, value || "—")));
@@ -50,7 +54,22 @@ definePage("me", () => {
   };
 
   async function restart() {
-    if (!S.status) return toast(L("Connect to the module first.", "请先连接蓝牙"));
+    const state = getConnectionState();
+    if (state === CONN_STATES.DISCONNECTED || state === CONN_STATES.CONNECTION_ERROR) {
+      return toast(L("Connect to the module first.", "请先连接蓝牙"));
+    }
+    if (state === CONN_STATES.CONNECTING) {
+      return toast(L("Connecting to the module. Wait for connection to finish.", "正在连接模块，请稍候。"), "warn", 3000);
+    }
+    if (state === CONN_STATES.CONNECTED_BOOTLOADER || S.boot || (S.link && S.link.boot)) {
+      return toast(L("Restart (0xA5) is not supported in Bootloader mode. Use Update firmware or power-cycle the module.", "升级模式不支持重启指令（0xA5）。请使用「更新固件」或断电重启模块。"), "warn", 3500);
+    }
+    if (state === CONN_STATES.CONNECTED_WAITING_STATUS || !S.status) {
+      return toast(L("Connected, waiting for module status response before restart.", "已连接，请等待模块返回状态后再重启。"), "warn", 3000);
+    }
+    if (state === CONN_STATES.AUTH_REQUIRED) {
+      return toast(L("Connected, enter the BLE password first.", "已连接，请先输入蓝牙密码。"), "warn", 3000);
+    }
     const c = buildA5(S.status);
     const r = await ask(c.type, c.payload, { confirm: { en: "Restart the module?", zh: "确定要重启模块吗?" }, timeout: 3000 });
     if (r) toast(L("Module restarted", "重启模块成功"), "ok");
@@ -64,18 +83,27 @@ definePage("me", () => {
 
   function connectionCard() {
     const link = S.link;
-    const on = link && link.connected;
+    const on = isLinkConnected(link);
+    const state = getConnectionState();
     const supported = S.mock || WebLink.available();
     if (!on) {
       const allBox = h("input", { type: "checkbox" });
       allBox.checked = all;
       allBox.addEventListener("change", () => { all = allBox.checked; });
+      const titleText = state === CONN_STATES.CONNECTING
+        ? L("Connecting...", "连接中...")
+        : state === CONN_STATES.CONNECTION_ERROR
+          ? L("Connection error", "连接失败")
+          : L("Not connected", "未连接");
+      const subText = state === CONN_STATES.CONNECTION_ERROR && S.connError
+        ? L(`Failed at ${S.connError.step}: ${S.connError.message}`, `在 ${S.connError.step} 阶段失败：${S.connError.message}`)
+        : supported ? L("Pick TSL6, or SCRL-xxxx for a BLE board, in the browser's Bluetooth list.", "在浏览器的蓝牙列表中选择 TSL6，BLE模块请选择 SCRL-xxxx。")
+          : L("This browser has no Web Bluetooth.", "此浏览器不支持网页蓝牙。");
       return h("div", { class: "card" },
         h("div", { class: "li first" }, h("span", { class: "chip" }, icon("bluetooth-off", 22)),
-          h("div", { class: "li-text" }, h("div", { class: "li-title" }, h("span", null, L("Not connected", "未连接"))),
-            h("div", { class: "li-sub" }, supported ? L("Pick TSL6, or SCRL-xxxx for a BLE board, in the browser's Bluetooth list.", "在浏览器的蓝牙列表中选择 TSL6，BLE模块请选择 SCRL-xxxx。")
-              : L("This browser has no Web Bluetooth.", "此浏览器不支持网页蓝牙。"))),
-          supported ? h("button", { class: "btn primary small", type: "button", "data-id": "connect", onclick: () => connect({ all }) }, L("Connect", "连接")) : null),
+          h("div", { class: "li-text" }, h("div", { class: "li-title" }, h("span", null, titleText)),
+            h("div", { class: "li-sub" }, subText)),
+          supported ? h("button", { class: "btn primary small", type: "button", "data-id": "connect", disabled: state === CONN_STATES.CONNECTING, onclick: () => connect({ all }) }, L("Connect", "连接")) : null),
         supported ? h("label", { class: "li check-row" }, allBox,
           h("div", { class: "li-text" }, h("div", { class: "li-title" }, h("span", null, L("Show all devices", "显示所有设备"))),
             h("div", { class: "li-sub" }, L("Use it if the module does not appear.", "找不到模块时使用。")))) : null);
@@ -83,21 +111,33 @@ definePage("me", () => {
     // The H2 board uses this size only for its firmware update, and steps down after a cut write.
     const sizes = isH2() ? CHUNK_STEPS.map(n => [n, n === platformChunk() ? L(`${n} bytes (default)`, `${n} 字节（默认）`) : L(`${n} bytes`, `${n} 字节`)])
       : [[platformChunk(), L(`${platformChunk()} bytes (default)`, `${platformChunk()} 字节（默认）`)], [SAFE_CHUNK, L("20 bytes (safe, slow)", "20 字节（稳定，较慢）")]];
+    const replyText = S.boot
+      ? L(`Bootloader status received (${S.boot.length} bytes)`, `已收到升级模式状态（${S.boot.length} 字节）`)
+      : S.status
+        ? L(`Runtime status received (${S.status.length} bytes)`, `已收到运行模式状态（${S.status.length} 字节）`)
+        : L("Waiting for status reply (no reply yet)", "等待状态应答（尚无应答）");
+    const connSub = state === CONN_STATES.CONNECTED_BOOTLOADER
+      ? L("Boot mode: flash a runtime with Update firmware below", "升级模式：请用下方「更新固件」刷写运行固件")
+      : state === CONN_STATES.CONNECTED_WAITING_STATUS
+        ? L("Connected, waiting for initial status reply", "已连接，等待初始状态应答")
+        : state === CONN_STATES.AUTH_REQUIRED || !link.authed
+          ? L("Connected, password needed", "已连接，需要密码")
+          : L("Connected", "已连接");
     return h("div", { class: "card" },
-      h("div", { class: "li first" }, h("span", { class: "chip green" }, icon("bluetooth-connected", 22)),
+      h("div", { class: "li first" }, h("span", { class: "chip " + (state === CONN_STATES.CONNECTED_BOOTLOADER ? "amber" : "green") }, icon("bluetooth-connected", 22)),
         h("div", { class: "li-text" }, h("div", { class: "li-title" }, h("span", null, link.name)),
-          h("div", { class: "li-sub" }, link.boot ? L("Boot mode: flash a runtime with Update firmware below", "升级模式：请用下方「更新固件」刷写运行固件")
-            : link.authed ? L("Connected", "已连接") : L("Connected, password needed", "已连接，需要密码"))),
+          h("div", { class: "li-sub" }, connSub)),
         h("button", { class: "btn small", type: "button", "data-id": "disconnect", onclick: () => disconnect() }, L("Disconnect", "断开"))),
-      link.authed || link.boot ? null : h("div", { class: "li" }, h("span", { class: "chip amber" }, icon("key-round", 22)),
+      link.authed || state === CONN_STATES.CONNECTED_BOOTLOADER || state === CONN_STATES.CONNECTED_WAITING_STATUS ? null : h("div", { class: "li" }, h("span", { class: "chip amber" }, icon("key-round", 22)),
         h("div", { class: "li-text" }, h("div", { class: "li-title" }, h("span", null, L("BLE password", "蓝牙密码"))),
           h("div", { class: "li-sub" }, L("The module sends data only after the password.", "模块需验证密码后才发送数据。"))),
         h("button", { class: "btn primary small", type: "button", "data-id": "enter-password", onclick: () => askPassword("manual") }, L("Enter password", "输入密码"))),
-      h("div", { class: "li" }, h("span", { class: "chip" }, icon("activity", 22)),
+      h("div", { class: "li", "data-id": "module-reply-row" }, h("span", { class: "chip" }, icon("activity", 22)),
         h("div", { class: "li-text" }, h("div", { class: "li-title" }, h("span", null, L("Module reply", "模块应答"))),
-          h("div", { class: "li-sub" }, S.status ? L(`Status received (${S.status.length} bytes)`, `已收到状态（${S.status.length} 字节）`) : L("No reply yet", "尚无应答"))),
+          h("div", { class: "li-sub", "data-id": "module-reply-text" }, replyText)),
         h("button", { class: "btn small", type: "button", onclick: async () => {
           const p = await link.readStatus().catch(() => null);
+          render();
           toast(p ? L("Status read", "读取成功") : L("No reply from the module.", "模块无应答"), p ? "ok" : "warn");
         } }, L("Read", "读取"))),
       h("button", { class: "li", type: "button", onclick: async () => {
@@ -109,15 +149,69 @@ definePage("me", () => {
         h("div", { class: "li-trail" }, h("span", { class: "val" }, String(link.chunk)), chev())));
   }
 
+  function connDiagCard() {
+    const link = S.link;
+    const state = getConnectionState();
+    const diag = link && link.connDiag ? link.connDiag : null;
+    const gattText = link && typeof link.isGattConnected === "function"
+      ? (link.isGattConnected() ? (S.mock ? "mock-connected" : "connected") : "disconnected")
+      : (isLinkConnected(link) ? "connected" : "disconnected");
+    const modeText = state === CONN_STATES.CONNECTED_BOOTLOADER
+      ? L("Bootloader", "升级模式 (Bootloader)")
+      : state === CONN_STATES.CONNECTED_RUNTIME || state === CONN_STATES.AUTH_REQUIRED
+        ? L("Runtime", "运行模式 (Runtime)")
+        : state === CONN_STATES.CONNECTED_WAITING_STATUS
+          ? L("Connected (waiting status)", "已连接（等待状态）")
+          : L("Disconnected", "未连接");
+    const rawStatus = S.status || S.boot || (link && (link.status || link.boot)) || null;
+    const dec = rawStatus ? decodeStatus(rawStatus) : null;
+    const bootVerText = dec && typeof dec.bootVer === "number" ? formatVersion(dec.bootVer << 8) : "—";
+    const lastKind = S.lastStatusKind || (diag && diag.lastStatusKind) || (S.boot ? "bootloader" : S.status ? "runtime" : null);
+    const lastAt = S.lastStatusAt || (diag && diag.lastStatusAtMs) || null;
+    const lastLen = S.lastStatusLength ?? (diag && diag.lastStatusLength) ?? (rawStatus ? rawStatus.length : null);
+    const lastStatusText = lastKind
+      ? `${lastKind === "bootloader" ? "Bootloader" : "Runtime"}${lastAt ? ` (${fmtTime(new Date(lastAt))})` : ""}`
+      : L("None", "无");
+    const errStep = (S.connError && S.connError.step) || (diag && diag.lastErrorStep) || null;
+    const errMsg = (S.connError && S.connError.message) || (diag && diag.lastErrorMessage) || null;
+    const lastErrText = errMsg ? (errStep ? `[${errStep}] ${errMsg}` : errMsg) : L("None", "无");
+
+    return h("div", { class: "card", "data-id": "conn-diag-card" },
+      infoRow("BLE Connection", "BLE 连接状态", state, true, true, "diag-ble-conn"),
+      infoRow("GATT Connection", "GATT 连接", gattText, false, true, "diag-gatt"),
+      infoRow("Service Discovery", "服务发现", diag ? diag.serviceDiscovery : "idle", false, true, "diag-service"),
+      infoRow("Characteristic Discovery", "特性发现", diag ? diag.charDiscovery : "idle", false, true, "diag-char"),
+      infoRow("Notification Status", "通知状态", diag ? diag.notifyStatus : "idle", false, true, "diag-notify"),
+      infoRow("Device Name", "设备名称", isLinkConnected(link) || (link && link.name) ? link.name : "—", false, false, "diag-dev-name"),
+      infoRow("Runtime / Bootloader Mode", "运行 / 升级模式", modeText, false, false, "diag-mode"),
+      infoRow("Bootloader Version", "Bootloader 版本", bootVerText, false, false, "diag-boot-ver"),
+      infoRow("Last Status Response", "最近状态应答", lastStatusText, false, false, "diag-last-status"),
+      infoRow("Last Response Length", "最近应答长度", lastLen != null ? `${lastLen} bytes` : "—", false, true, "diag-last-len"),
+      infoRow("Last Connection Error", "最近连接错误", lastErrText, false, false, "diag-last-err"));
+  }
+
   function render() {
     clear(el);
+    const state = getConnectionState();
     const m = S.status ? meInfo(S.status) : null;
+    const bootDec = !m && S.boot ? decodeStatus(S.boot) : null;
     el.append(grp(h("div", { class: "sec-label" }, L("Connection", "连接")), connectionCard()));
+    el.append(grp(h("div", { class: "sec-label" }, L("Connection diagnostics", "连接诊断")), connDiagCard()));
 
     // Upkeep of the module: one Firmware row (the runtime of a TSL6, the image of a board), password, restart, defaults.
-    const restartRow = h("button", { class: "li", type: "button", "data-id": "restart", onclick: restart },
+    const restartBlockedBoot = state === CONN_STATES.CONNECTED_BOOTLOADER || Boolean(S.boot || (S.link && S.link.boot));
+    const restartWaiting = state === CONN_STATES.CONNECTED_WAITING_STATUS;
+    const restartDisabled = restartBlockedBoot || restartWaiting;
+    const restartSub = restartBlockedBoot
+      ? L("Unsupported in Bootloader mode (0xA5 requires Runtime). Use Update firmware or power-cycle.", "升级模式不支持重启指令（0xA5 仅支持运行模式）。请使用「更新固件」或断电重启。")
+      : restartWaiting
+        ? L("Connected, waiting for module status response.", "已连接，正在等待模块状态应答。")
+        : null;
+    const restartRow = h("button", { class: "li", type: "button", "data-id": "restart", disabled: restartDisabled, onclick: restart },
       h("span", { class: "chip" }, icon("refresh-cw", 22)),
-      h("div", { class: "li-text" }, h("div", { class: "li-title" }, h("span", null, L("Restart module", "重启模块")))),
+      h("div", { class: "li-text" },
+        h("div", { class: "li-title" }, h("span", null, L("Restart module", "重启模块"))),
+        restartSub ? h("div", { class: "li-sub", "data-id": "restart-reason" }, restartSub) : null),
       h("span", { class: "btn small", "aria-hidden": "true" }, L("Restart", "重启")));
     // The reset of all settings has a card of its own, apart from Restart.
     // The two rows that delete data share one card: the module settings, and what this browser saved.
@@ -194,11 +288,11 @@ definePage("me", () => {
         stackRow("Last reset reasons", "最近复位原因", Array.isArray(info.rst_log) ? info.rst_log.map(resetReasonName).join(", ") : null),
         infoRow("App build", "应用版本", APP_BUILD))));
     } else el.append(grp(h("div", { class: "sec-label" }, L("Module", "模块")), h("div", { class: "card" },
-      infoRow("Device ID", "设备ID", m && m.moduleId, true, true),
+      infoRow("Device ID", "设备ID", (m && m.moduleId) || (bootDec && bootDec.moduleId), true, true),
       infoRow("MAC", "设备MAC", m && m.mac, false, true),
       m && m.vin ? infoRow("Vehicle VIN", "车辆VIN", m.vin, false, true) : null,
-      infoRow("Firmware", "固件版本", m && m.runVersion),
-      infoRow("Bootloader", "BOOT版本", m && m.bootVersion),
+      infoRow("Firmware", "固件版本", m ? m.runVersion : (bootDec ? L("Bootloader mode (no runtime)", "升级模式（无运行固件）") : null)),
+      infoRow("Bootloader", "BOOT版本", (m && m.bootVersion) || (bootDec && typeof bootDec.bootVer === "number" ? formatVersion(bootDec.bootVer << 8) : null)),
       infoRow("App build", "应用版本", APP_BUILD)),
     h("p", { class: "sec-foot" }, L("The module reports the firmware version. The vendor app may show another number.",
       "版本号由模块报告。原厂小程序可能显示其他版本号。"))));
@@ -216,7 +310,14 @@ definePage("me", () => {
   render();
   return {
     el,
-    enter() { offs.push(onBus("status", render)); offs.push(onBus("conn", render)); offs.push(onBus("release", render)); void checkRelease(); },
+    enter() {
+      offs.push(onBus("status", render));
+      offs.push(onBus("boot", render));
+      offs.push(onBus("auth", render));
+      offs.push(onBus("conn", render));
+      offs.push(onBus("release", render));
+      void checkRelease();
+    },
     refresh: render, // Back from a sub-page (auto gauges) must not show a stale link card
     leave() { offs.splice(0).forEach(f => f()); },
   };
