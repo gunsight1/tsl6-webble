@@ -12,6 +12,22 @@ export const TARGET_RUNTIME = 1;
 export const SAFE_CHUNK = 20;
 export const BOOT_WINDOW_MS = 10000; // the bootloader goes back to the runtime after about 10 s without a valid 0x53
 
+export const FLASH_ERRORS = Object.freeze({
+  PREPARE_TIMEOUT: "PREPARE_TIMEOUT",
+  PREPARE_REJECTED: "PREPARE_REJECTED",
+  PREPARE_INVALID_RESPONSE: "PREPARE_INVALID_RESPONSE",
+  PREPARE_LATE_RESPONSE: "PREPARE_LATE_RESPONSE",
+  BLE_WRITE_FAILED: "BLE_WRITE_FAILED",
+  BLE_DISCONNECTED: "BLE_DISCONNECTED",
+});
+
+export function makeFlashError(code, message, diagnostics = null) {
+  const err = new Error(message);
+  err.code = code;
+  err.diagnostics = diagnostics;
+  return err;
+}
+
 export const KNOWN_IMAGES = {
   "b1b2a3aa5e71d88336719bccb5da822faffc05acf50b5b482e570f1981dabbd5": "original June 2026 dump (runtime V1.0.00, HAS the vendor backdoor)",
   "7008bd0d6802de2daa9fb7743f3cc460f21dbaa35c799c94c55082c6d93093af": "secured build (June 2026 dump, backdoor removed)",
@@ -168,11 +184,76 @@ function fallbackChunk(link, why) {
 
 // Bootloader update: 0x55 prepare, 0x53 start, 0x57 per page, 0x45 finish.
 // The caller checks that the module is in boot mode. onPage(done, total, seconds) reports progress.
-export async function flashPages(link, pages, uid, { onPage = () => {}, now = () => performance.now() } = {}) {
+export async function flashPages(link, pages, uid, {
+  onPage = () => {},
+  now = () => performance.now(),
+  prepareTimeoutMs = 2000,
+  prepareTries = 3,
+  lateGraceMs = 300,
+} = {}) {
   const arg = bootArg(uid);
+  const supportsDiag = !!(link && typeof link.on === "function" && "lastRequestDiag" in link);
 
-  let r = await link.request(0x55, arg, { timeout: 2000, tries: 3 });
-  if (r === null || (r.payload.length && r.payload[0] !== 0)) throw new Error(`0x55 prepare failed (reply ${r ? lhex(r.payload) : "none"}). Wrong module ID, or not in boot mode`);
+  let r;
+  try {
+    r = await link.request(0x55, arg, { timeout: prepareTimeoutMs, tries: prepareTries });
+  } catch (e) {
+    const code = e.code === FLASH_ERRORS.BLE_DISCONNECTED || link.connected === false
+      ? FLASH_ERRORS.BLE_DISCONNECTED
+      : FLASH_ERRORS.BLE_WRITE_FAILED;
+    throw makeFlashError(code, `[${code}] 0x55 prepare failed: ${e.message}`, e.diagnostics || link.lastRequestDiag || null);
+  }
+
+  const diag = supportsDiag ? link.lastRequestDiag : null;
+  if (r === null) {
+    if ((diag && diag.errorCode === FLASH_ERRORS.BLE_DISCONNECTED) || link.connected === false) {
+      throw makeFlashError(FLASH_ERRORS.BLE_DISCONNECTED, "[BLE_DISCONNECTED] 0x55 prepare failed: BLE link disconnected while waiting for reply", diag);
+    }
+    const invalidAttempt = diag && diag.attempts.find(a => a.checksumFailed || a.unexpectedResponse || (a.rawNotifyDelta > 0 && a.decoderResult !== "matched"));
+    if (invalidAttempt) {
+      const reason = invalidAttempt.checksumFailed
+        ? `checksum failed (${invalidAttempt.checksumFailCount})`
+        : invalidAttempt.unexpectedResponse
+          ? `unexpected command (${invalidAttempt.unexpectedCmds.map(c => "0x" + c.toString(16).toUpperCase()).join(",")})`
+          : `unparsed raw notification (delta=${invalidAttempt.rawNotifyDelta}, decoder=${invalidAttempt.decoderResult})`;
+      throw makeFlashError(FLASH_ERRORS.PREPARE_INVALID_RESPONSE, `[PREPARE_INVALID_RESPONSE] 0x55 prepare failed (${reason})`, diag);
+    }
+    if (supportsDiag && lateGraceMs > 0 && diag && !diag.lateResponse) {
+      await new Promise(resolve => {
+        let timer = 0;
+        const done = () => { clearTimeout(timer); offLate(); offState(); resolve(); };
+        const offLate = link.on("late-reply", ev => { if (ev.diag === diag) done(); });
+        const offState = link.on("state", st => { if (st && st.connected === false) done(); });
+        timer = setTimeout(done, lateGraceMs);
+      });
+    }
+    if (diag && diag.lateResponse) {
+      throw makeFlashError(
+        FLASH_ERRORS.PREPARE_LATE_RESPONSE,
+        `[PREPARE_LATE_RESPONSE] 0x55 prepare failed: late reply (${diag.latePayloadHex || "empty"}) arrived +${diag.lateDelayAfterTimeoutMs} ms after timeout`,
+        diag
+      );
+    }
+    throw makeFlashError(
+      FLASH_ERRORS.PREPARE_TIMEOUT,
+      "[PREPARE_TIMEOUT] 0x55 prepare failed (reply none). No reply within timeout (cannot confirm whether module received request or response was lost)",
+      diag
+    );
+  }
+  if (r.payload.length === 0 || r.payload.length > 1) {
+    throw makeFlashError(
+      FLASH_ERRORS.PREPARE_INVALID_RESPONSE,
+      `[PREPARE_INVALID_RESPONSE] 0x55 prepare failed (invalid payload length ${r.payload.length}: ${lhex(r.payload) || "empty"})`,
+      diag
+    );
+  }
+  if (r.payload[0] !== 0) {
+    throw makeFlashError(
+      FLASH_ERRORS.PREPARE_REJECTED,
+      `[PREPARE_REJECTED] 0x55 prepare failed (reply ${lhex(r.payload)}). Bootloader rejected prepare (check module ID or boot mode)`,
+      diag
+    );
+  }
   link.log("0x55 prepare: OK", "ok");
 
   r = await link.request(0x53, arg, { timeout: 3000, tries: 3 });
