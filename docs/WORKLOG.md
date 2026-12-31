@@ -188,6 +188,14 @@
   6. `docs/HANDOFF.md`, `docs/DECISIONS.md`(`ADR-016`), `docs/WORKLOG.md` 갱신.
 - 남은 일 — `tsl6-webble` 및 `tsl6-remake` BLE 수정본을 각각 커밋·푸시·PR 생성하고, 사용자가 병합 후 `tsl6-remake` 배터리 진단(`0xD0 01` START) 작업을 별도 브랜치에서 이어간다. 관련 ADR `ADR-015`, `ADR-016`, 이전 기록 `WB-212-01`.
 
+## WB-213-02 · 2026-12-31 18:54 KST · macOS / Antigravity · 시트 4B 패치 펌웨어 명칭 `gunsight_v1` 통일
+- 기준과 범위 — 브랜치 `feature/boot-v10-recovery-and-ble-diagnostics`, HEAD `4696399`. 시트 `0x04F3` DLC=4 패치 펌웨어(SHA-256 `a478f31a...51a5a8`)의 로컬 파일명·웹앱 표시명·로컬 서버 경로를 `gunsight_v1` / `gunsight_v1.bin`으로 통일.
+- 실행과 결과 —
+  1. 로컬 캐시 및 백업 파일명 통일: `~/.local/share/tsl6-webble/gunsight_v1/<sha>/gunsight_v1.bin`, `~/Downloads/gunsight_v1.bin` (SHA-256 동일).
+  2. `public/lib/tsl6-flash.js`, `public/app/pages/firmware.js`, `scripts/dev-server.mjs`의 빌드 ID·라벨·경로를 `gunsight_v1` / `/gunsight_v1.bin`으로 갱신.
+  3. 로컬 테스트 및 HTTP 200 확인 후 기존 PR #2 브랜치에 커밋·푸시.
+- 남은 일 — PR #2 병합. 관련 ADR `ADR-016`, 이전 기록 `WB-213-01`.
+
 <!-- 새 항목 형식. 이전 항목을 수정하지 않는다.
 ## WB-28-02 · YYYY-MM-DD HH:mm KST · 실행자/환경 · 시작|중간|중단|인계|완료|정정
 - 기준과 범위 — 브랜치, HEAD, 기존 변경, 이번 목표
