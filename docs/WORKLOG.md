@@ -177,6 +177,17 @@
   5. 최종 회고 보고서 `report/tsl6-webble__final_recovery_postmortem_20261230.md`, `docs/DECISIONS.md`(`ADR-015`), `docs/HANDOFF.md` 갱신.
 - 남은 일 — 실기기 복구 목표 달성 완료. 원하면 `resolveBootUid()` V1.0.00 단위 테스트 추가 및 임시 `Probe 0x55` 버튼 정리·커밋 여부를 사용자가 결정한다. 관련 ADR `ADR-014`, `ADR-015`, 이전 기록 `WB-2112-02`.
 
+## WB-213-01 · 2026-12-31 18:50 KST · macOS / Antigravity · 시트 CAN `0x04F3` DLC=4 패치 실차 검증 완료 및 PR 준비
+- 기준과 범위 — 브랜치 `feature/boot-v10-recovery-and-ble-diagnostics`, HEAD `f5c68ab`. 2020 Model 3 LR 차량 업데이트 이후 미동작하던 시트 이동 기능의 원인을 CAN 읽기 전용 캡처와 펌웨어 역어셈블로 규명하고, `Prompt build v1` 기반 1바이트 패치(`DLC 3 -> 4`)를 적용·실차 검증.
+- 실행과 결과 —
+  1. 실차 `Data debug mode` 캡처: `0x04F3`이 `500 ms` 주기로 `00 00 00 00` (`DLC = 4`, 카운터/체크섬 없음) 송출됨을 확인.
+  2. `runtime-prompt-v1.bin` `0xEEBE`–`0xEF1E` RV32IMC 역어셈블: `frame.data[0..3]` 4바이트를 이미 기록하면서도 `0xEEC8`에서 `8d 47` (`c.li a5, 3`)으로 `DLC = 3` 전송 중임을 확인.
+  3. 1바이트 패치(`0xEF40`: `8d -> 91`, `c.li a5, 4`)로 `runtime-prompt-v1-seat4b.bin`(73,872 B, 72p, SHA-256 `a478f31a428d1395a1496fafc5fe6174b0de56dc0a79ea78f97635bf6351a5a8`) 생성 후 `~/.local/share/tsl6-webble/prompt-v1-seat4b/`에 보관.
+  4. `public/lib/tsl6-flash.js`, `public/app/pages/firmware.js`, `scripts/dev-server.mjs`에 `Prompt build v1 + Seat 4B fix (test)` 등록(`GET /runtime-prompt-v1-seat4b.bin` `HTTP 200` 73,872 B, `test/flash.mjs` 13/13 PASS, `v2_10__cache.mjs` 5/5 PASS).
+  5. **실차 검증 완료**: 로컬 웹앱(`http://127.0.0.1:8080/#firmware`)으로 플래싱 완료 후 실차 시트 이동, 블루투스 버튼, `tsl6-remake` Android 앱 제어까지 정상 동작 확인.
+  6. `docs/HANDOFF.md`, `docs/DECISIONS.md`(`ADR-016`), `docs/WORKLOG.md` 갱신.
+- 남은 일 — `tsl6-webble` 및 `tsl6-remake` BLE 수정본을 각각 커밋·푸시·PR 생성하고, 사용자가 병합 후 `tsl6-remake` 배터리 진단(`0xD0 01` START) 작업을 별도 브랜치에서 이어간다. 관련 ADR `ADR-015`, `ADR-016`, 이전 기록 `WB-212-01`.
+
 <!-- 새 항목 형식. 이전 항목을 수정하지 않는다.
 ## WB-28-02 · YYYY-MM-DD HH:mm KST · 실행자/환경 · 시작|중간|중단|인계|완료|정정
 - 기준과 범위 — 브랜치, HEAD, 기존 변경, 이번 목표

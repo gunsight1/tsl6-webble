@@ -174,3 +174,18 @@
   2. `public/lib/tsl6-flash.js`의 `uid14()` 치환식(`id[4:12] + id[0:6]`) 및 Prepare 승인·무결성 검증 로직은 Bootloader `V1.2.00` 하위 호환과 안전성을 위해 변경하지 않는다.
   3. `runtime-nokey.bin`은 대상 Bootloader `V1.0.00` 실기기 1대에서 플래싱·부팅·BLE 인증까지 실측 성공했으나, 타 하드웨어 리비전 일반 보증은 아니므로 UI의 일반 호환성 보수 표시는 유지한다.
 - **재검토 조건**: 다른 Bootloader 버전(`V1.1.00` 등)의 `UID14` 규칙이 추가 확인되거나, 임시 `Probe 0x55` UI 및 V1.0.00 전용 단위 테스트를 정식 릴리스 형태로 정리할 때.
+
+---
+
+## ADR-016 · 실차 확정 · 시트 제어 CAN `0x04F3` `DLC=4` 1바이트 패치 (`Prompt v1 + Seat 4B`)
+
+- **상태**: 확정 (Adopted, 2026-12-31 · 실차 검증 완료)
+- **배경**: 2020년식 Model 3 Long Range 차량 정식 업데이트 이후 June 2026 기반 `V1.0.00` 런타임(`Secured` / `Prompt build v1`)에서 도어·크랙션·글로브박스는 정상이었으나 시트 이동만 무반응이었다.
+- **실측 및 역어셈블 근거**:
+  1. 실차 `Data debug mode`(`0xC0`) 읽기 전용 캡처: 차량 CAN 버스에서 `0x04F3`이 `500 ms` 주기로 **`00 00 00 00` (`DLC = 4`)** 송출됨을 확인(36프레임 연속 동일 → 롤링 카운터/체크섬 없음).
+  2. `runtime-prompt-v1.bin` RISC-V(RV32IMC) 역어셈블(`0xEEBE`–`0xEF1E`): 시트 송신 함수는 이미 `frame.data[0..3]` 4바이트(`7(sp)`–`10(sp)`)를 모두 채우고 있었으나, `0xEEC8`(Page 59, 파일 오프셋 `0xEF40`)에서 `8d 47`(`c.li a5, 3`)으로 **`DLC = 3`**만 설정하고 있었다.
+  3. 원본(`runtime.bin`) vs `Secured`(`runtime-nokey.bin`) 3바이트 diff 대조로 이미지 레벨 트레일러 CRC/서명이 없음을 확인.
+- **결정**:
+  1. `runtime-prompt-v1.bin` 기반 `0xEEC8` 1바이트 패치(`8d 47` → `91 47`, `c.li a5, 4`, `DLC = 4`) 빌드(`runtime-prompt-v1-seat4b.bin`, `73,872 B`, `72p`, SHA-256 `a478f31a428d1395a1496fafc5fe6174b0de56dc0a79ea78f97635bf6351a5a8`)를 사용자 로컬 캐시(`~/.local/share/tsl6-webble/prompt-v1-seat4b/<sha>/`)에 보관하고, `public/lib/tsl6-flash.js`·`public/app/pages/firmware.js`·`scripts/dev-server.mjs`에 SHA-256 검증 빌드로 등록한다(`public/`에 바이너리 미복사 유지).
+  2. 실차 플래싱 후 시트 이동 정상 동작 및 리메이크 Android 앱(`tsl6-remake`) 연동 제어까지 실사용 검증을 완료했다.
+- **재검토 조건**: 향후 테슬라 차량 업데이트로 `0x04F3` ID·DLC·비트 레이아웃이 추가 변경되는 경우.
