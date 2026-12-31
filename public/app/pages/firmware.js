@@ -8,7 +8,7 @@ import { S, definePage, onBus, connect, go, log } from "../app.js";
 import { decodeStatus } from "../../lib/tsl6-settings.js";
 import { formatVersion } from "../../lib/tsl6-status.js";
 import {
-  inRuntime, inBoot, uid14, bootArg, lhex, inspectImage, origPassOk, fetchSecured, fetchPrompt, fetchPromptV1, fetchPromptV1Seat4b, fetchStock,
+  inRuntime, inBoot, uid14, bootArg, lhex, inspectImage, origPassOk, fetchSecured, fetchPrompt, fetchPromptV1, fetchGunsightV1, fetchStock,
   flashPages, requestRestart, reconnectFast, SAFE_CHUNK,
 } from "../../lib/tsl6-flash.js";
 
@@ -137,11 +137,11 @@ const BUILDS = {
     note: ["The first prompt build, tested on the car on 2026-11-14. It sends one tick pair for each prompt and nothing more, also when the nag goes on to the chime. Use it to go back if v2 does not work for you.",
       "第一个提示版，2026-11-14 已实车测试。每次提示只操作一次减加，提示升级为提示音时也不再操作。如果 v2 不适合你，可用它退回。"],
   },
-  promptV1Seat4b: {
-    label: ["Prompt build v1 + Seat 4B fix (test)", "提示版 v1 + 座椅 4B 修复（测试）"],
-    fetch: async () => ({ ...(await fetchPromptV1Seat4b()), url: "runtime-prompt-v1-seat4b.bin" }),
-    note: ["Prompt build v1 with 1-byte patch at 0xEEC8 (c.li a5, 3 -> 4): sends CAN 0x4F3 seat frame with DLC=4 instead of DLC=3 to match updated Tesla vehicle firmware.",
-      "提示版 v1 加上 0xEEC8 单字节补丁（DLC 3 -> 4）：以 4 字节发送 CAN 0x4F3 座椅帧，适配新版特斯拉车机固件。"],
+  gunsight_v1: {
+    label: ["gunsight_v1 (Prompt v1 + Seat 4B)", "gunsight_v1（提示版 v1 + 座椅 4B）"],
+    fetch: async () => ({ ...(await fetchGunsightV1()), url: "gunsight_v1.bin" }),
+    note: ["<b>gunsight_v1</b>: Prompt build v1 with 1-byte patch at 0xEEC8 (c.li a5, 3 -> 4), sending CAN 0x4F3 seat frame with DLC=4. Car-verified on 2020 Model 3 LR.",
+      "<b>gunsight_v1</b>：提示版 v1 加上 0xEEC8 单字节补丁（DLC 3 -> 4），以 4 字节发送 CAN 0x4F3 座椅帧。已在 2020 Model 3 LR 实车验证。"],
   },
   original: {
     label: ["Original build (backdoor)", "原版（有后门）"],

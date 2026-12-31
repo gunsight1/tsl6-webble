@@ -34,7 +34,7 @@ export const KNOWN_IMAGES = {
   [ORIGINAL_SHA]: "original June 2026 dump (runtime V1.0.00, HAS the vendor backdoor)",
   "7008bd0d6802de2daa9fb7743f3cc460f21dbaa35c799c94c55082c6d93093af": "secured build (June 2026 dump, backdoor removed)",
   "8d22e7b1d7b8dfa4fc7d82abcd4eca175633786bbf584af9a5bf703a97b55373": "prompt build v1 (secured build + scroll on the hands-on prompt)",
-  "a478f31a428d1395a1496fafc5fe6174b0de56dc0a79ea78f97635bf6351a5a8": "prompt build v1 + seat 0x4F3 DLC=4 patch (test)",
+  "a478f31a428d1395a1496fafc5fe6174b0de56dc0a79ea78f97635bf6351a5a8": "gunsight_v1 (prompt build v1 + seat 0x4F3 DLC=4 fix)",
   "8f69a6e4387e2b356a095d47839f93ca61c5811ac8a551d18c4f6517aa9f7aeb": "prompt build v2 (prompt build + one more scroll at each nag escalation)",
 };
 export const SECURED_SHA = "7008bd0d6802de2daa9fb7743f3cc460f21dbaa35c799c94c55082c6d93093af";
@@ -46,13 +46,13 @@ export const PROMPT_SHA = "8f69a6e4387e2b356a095d47839f93ca61c5811ac8a551d18c4f6
 export const PROMPT_URL = new URL("../runtime-prompt.bin", import.meta.url).href;
 export const PROMPT_V1_SHA = "8d22e7b1d7b8dfa4fc7d82abcd4eca175633786bbf584af9a5bf703a97b55373";
 export const PROMPT_V1_URL = new URL("../runtime-prompt-v1.bin", import.meta.url).href;
-export const PROMPT_V1_SEAT4B_SHA = "a478f31a428d1395a1496fafc5fe6174b0de56dc0a79ea78f97635bf6351a5a8";
-export const PROMPT_V1_SEAT4B_URL = new URL("../runtime-prompt-v1-seat4b.bin", import.meta.url).href;
+export const GUNSIGHT_V1_SHA = "a478f31a428d1395a1496fafc5fe6174b0de56dc0a79ea78f97635bf6351a5a8";
+export const GUNSIGHT_V1_URL = new URL("../gunsight_v1.bin", import.meta.url).href;
 export const BUILD_IDS_BY_SHA = Object.freeze({
   [ORIGINAL_SHA]: "original",
   [SECURED_SHA]: "secured",
   [PROMPT_V1_SHA]: "promptV1",
-  [PROMPT_V1_SEAT4B_SHA]: "promptV1Seat4b",
+  [GUNSIGHT_V1_SHA]: "gunsight_v1",
   [PROMPT_SHA]: "prompt",
 });
 export const DUMP_URLS = [
@@ -344,7 +344,7 @@ async function fetchKnown(url, want, name, fetchFn) {
 export const fetchSecured = (fetchFn = fetch) => fetchKnown(SECURED_URL, SECURED_SHA, "secured build", fetchFn);
 export const fetchPrompt = (fetchFn = fetch) => fetchKnown(PROMPT_URL, PROMPT_SHA, "prompt build", fetchFn);
 export const fetchPromptV1 = (fetchFn = fetch) => fetchKnown(PROMPT_V1_URL, PROMPT_V1_SHA, "prompt build v1", fetchFn);
-export const fetchPromptV1Seat4b = (fetchFn = fetch) => fetchKnown(PROMPT_V1_SEAT4B_URL, PROMPT_V1_SEAT4B_SHA, "prompt build v1 + seat 4B", fetchFn);
+export const fetchGunsightV1 = (fetchFn = fetch) => fetchKnown(GUNSIGHT_V1_URL, GUNSIGHT_V1_SHA, "gunsight_v1", fetchFn);
 export async function fetchStock(log, fetchFn = fetch) {
   for (const url of DUMP_URLS) {
     try {
