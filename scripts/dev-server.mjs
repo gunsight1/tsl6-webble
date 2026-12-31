@@ -18,7 +18,7 @@ const HOST = "127.0.0.1";
 const PORT = Number(process.env.PORT ?? 8080);
 const SECURED_SIZE = 72 * 1026;
 const PROMPT_V1_EXPECTED = "8d22e7b1d7b8dfa4fc7d82abcd4eca175633786bbf584af9a5bf703a97b55373";
-const PROMPT_V1_SEAT4B_EXPECTED = "a478f31a428d1395a1496fafc5fe6174b0de56dc0a79ea78f97635bf6351a5a8";
+const GUNSIGHT_V1_EXPECTED = "a478f31a428d1395a1496fafc5fe6174b0de56dc0a79ea78f97635bf6351a5a8";
 const APP_VERSION = "v2.10";
 
 const MIME = {
@@ -41,8 +41,8 @@ export function promptV1CacheFile() {
   return path.join(homedir(), ".local", "share", "tsl6-webble", "prompt-v1", PROMPT_V1_EXPECTED, "runtime-prompt-v1.bin");
 }
 
-export function promptV1Seat4bCacheFile() {
-  return path.join(homedir(), ".local", "share", "tsl6-webble", "prompt-v1-seat4b", PROMPT_V1_SEAT4B_EXPECTED, "runtime-prompt-v1-seat4b.bin");
+export function gunsightV1CacheFile() {
+  return path.join(homedir(), ".local", "share", "tsl6-webble", "gunsight_v1", GUNSIGHT_V1_EXPECTED, "gunsight_v1.bin");
 }
 
 async function readVerifiedPromptCache(filePath, expectedSha) {
@@ -122,16 +122,16 @@ const server = http.createServer(async (req, res) => {
   const method = (req.method || "GET").toUpperCase();
   const urlPath = new URL(req.url || "/", `http://${HOST}:${PORT}`).pathname;
 
-  if (urlPath === "/runtime-nokey.bin" || urlPath === "/runtime-prompt-v1.bin" || urlPath === "/runtime-prompt-v1-seat4b.bin") {
+  if (urlPath === "/runtime-nokey.bin" || urlPath === "/runtime-prompt-v1.bin" || urlPath === "/gunsight_v1.bin") {
     if (method !== "GET" && method !== "HEAD") {
       res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
       res.end("Method not allowed");
       return;
     }
     let result, label;
-    if (urlPath === "/runtime-prompt-v1-seat4b.bin") {
-      result = await readVerifiedPromptCache(promptV1Seat4bCacheFile(), PROMPT_V1_SEAT4B_EXPECTED);
-      label = "Prompt v1 + Seat 4B";
+    if (urlPath === "/gunsight_v1.bin") {
+      result = await readVerifiedPromptCache(gunsightV1CacheFile(), GUNSIGHT_V1_EXPECTED);
+      label = "gunsight_v1";
     } else if (urlPath === "/runtime-prompt-v1.bin") {
       result = await readVerifiedPromptCache(promptV1CacheFile(), PROMPT_V1_EXPECTED);
       label = "Prompt v1";
