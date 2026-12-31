@@ -42,8 +42,15 @@ export class MockLink extends LinkBase {
   get name() { return this.mode === "boot" ? "TSL6-BOOT (mock)" : "TSL6 (mock)"; }
   set name(_) { /* fixed by the mode */ }
   async open() {
+    this.emit("state", { connecting: true });
     await sleep(300);
     if (this.down) { const e = new Error("Connection failed (mock module restarting)"); e.name = "NetworkError"; throw e; }
+    this.beginSession();
+    this.connDiag.gattConnected = true;
+    this.connDiag.serviceDiscovery = "mock";
+    this.connDiag.charDiscovery = "mock";
+    this.connDiag.notifyStatus = "mock";
+    this.recordConnStep("gatt_connect", { ok: true, durationMs: 300, detail: "mock" });
     this.connected = true;
     this.log("connected to the MOCK module", "warn");
     this.emit("state", { connected: true });

@@ -17,6 +17,7 @@ export const FLASH_ERRORS = Object.freeze({
   PREPARE_REJECTED: "PREPARE_REJECTED",
   PREPARE_INVALID_RESPONSE: "PREPARE_INVALID_RESPONSE",
   PREPARE_LATE_RESPONSE: "PREPARE_LATE_RESPONSE",
+  PREPARE_AMBIGUOUS_RESPONSE: "PREPARE_AMBIGUOUS_RESPONSE",
   BLE_WRITE_FAILED: "BLE_WRITE_FAILED",
   BLE_DISCONNECTED: "BLE_DISCONNECTED",
 });
@@ -28,10 +29,12 @@ export function makeFlashError(code, message, diagnostics = null) {
   return err;
 }
 
+export const ORIGINAL_SHA = "b1b2a3aa5e71d88336719bccb5da822faffc05acf50b5b482e570f1981dabbd5";
 export const KNOWN_IMAGES = {
-  "b1b2a3aa5e71d88336719bccb5da822faffc05acf50b5b482e570f1981dabbd5": "original June 2026 dump (runtime V1.0.00, HAS the vendor backdoor)",
+  [ORIGINAL_SHA]: "original June 2026 dump (runtime V1.0.00, HAS the vendor backdoor)",
   "7008bd0d6802de2daa9fb7743f3cc460f21dbaa35c799c94c55082c6d93093af": "secured build (June 2026 dump, backdoor removed)",
   "8d22e7b1d7b8dfa4fc7d82abcd4eca175633786bbf584af9a5bf703a97b55373": "prompt build v1 (secured build + scroll on the hands-on prompt)",
+  "a478f31a428d1395a1496fafc5fe6174b0de56dc0a79ea78f97635bf6351a5a8": "prompt build v1 + seat 0x4F3 DLC=4 patch (test)",
   "8f69a6e4387e2b356a095d47839f93ca61c5811ac8a551d18c4f6517aa9f7aeb": "prompt build v2 (prompt build + one more scroll at each nag escalation)",
 };
 export const SECURED_SHA = "7008bd0d6802de2daa9fb7743f3cc460f21dbaa35c799c94c55082c6d93093af";
@@ -43,6 +46,15 @@ export const PROMPT_SHA = "8f69a6e4387e2b356a095d47839f93ca61c5811ac8a551d18c4f6
 export const PROMPT_URL = new URL("../runtime-prompt.bin", import.meta.url).href;
 export const PROMPT_V1_SHA = "8d22e7b1d7b8dfa4fc7d82abcd4eca175633786bbf584af9a5bf703a97b55373";
 export const PROMPT_V1_URL = new URL("../runtime-prompt-v1.bin", import.meta.url).href;
+export const PROMPT_V1_SEAT4B_SHA = "a478f31a428d1395a1496fafc5fe6174b0de56dc0a79ea78f97635bf6351a5a8";
+export const PROMPT_V1_SEAT4B_URL = new URL("../runtime-prompt-v1-seat4b.bin", import.meta.url).href;
+export const BUILD_IDS_BY_SHA = Object.freeze({
+  [ORIGINAL_SHA]: "original",
+  [SECURED_SHA]: "secured",
+  [PROMPT_V1_SHA]: "promptV1",
+  [PROMPT_V1_SEAT4B_SHA]: "promptV1Seat4b",
+  [PROMPT_SHA]: "prompt",
+});
 export const DUMP_URLS = [
   new URL("../runtime.bin", import.meta.url).href,
   "https://raw.githubusercontent.com/LQCross/TSL6-Firmware/main/latest-tsl6-535C62E239E339E31475FB10/runtime/runtime.bin",
@@ -83,27 +95,99 @@ export function restartArg(status) {
   return arg;
 }
 
-export function parseImage(buf) {
+const HEX_PAGE_LEN = PAGE * 2;
+const TOTAL_PAGE_KEYS = ["PageCount", "pageCount", "page_count", "totalPages", "total_pages", "total"];
+
+export function parseHexPage(item, index = 0) {
+  if (typeof item !== "string") throw new Error(`JSON hex entry ${index}: expected string`);
+  if (item.length !== HEX_PAGE_LEN) throw new Error(`JSON hex entry ${index}: length ${item.length}, expected ${HEX_PAGE_LEN}`);
+  if (!/^[0-9a-fA-F]+$/.test(item)) throw new Error(`JSON hex entry ${index}: invalid hex character`);
+  const out = new Uint8Array(PAGE);
+  for (let i = 0; i < PAGE; i++) out[i] = parseInt(item.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+function extractDeclaredTotal(obj) {
+  const keys = [...TOTAL_PAGE_KEYS];
+  if (Object.prototype.hasOwnProperty.call(obj, "pages") && !Array.isArray(obj.pages)) keys.push("pages");
+  const problems = [];
+  const validValues = new Set();
+  let invalid = false;
+  for (const k of keys) {
+    if (!Object.prototype.hasOwnProperty.call(obj, k) || obj[k] === undefined) continue;
+    const raw = obj[k];
+    let n = null;
+    if (typeof raw === "number" && Number.isInteger(raw)) n = raw;
+    else if (typeof raw === "string" && /^[1-9]\d*$/.test(raw)) n = Number(raw);
+    if (n === null || !Number.isSafeInteger(n) || n < 1 || n > MAX_PAGES) {
+      invalid = true;
+      problems.push(`invalid declared page count (${k})`);
+      continue;
+    }
+    validValues.add(n);
+  }
+  if (validValues.size > 1) {
+    invalid = true;
+    problems.push(`conflicting declared page counts (${[...validValues].join(" vs ")})`);
+  }
+  const declaredTotal = !invalid && validValues.size === 1 ? [...validValues][0] : null;
+  return { declaredTotal, declaredInvalid: invalid, problems };
+}
+
+function formatMissingRanges(missing) {
+  if (!missing.length) return "";
+  const ranges = [];
+  let start = missing[0], prev = missing[0];
+  for (let i = 1; i < missing.length; i++) {
+    if (missing[i] === prev + 1) { prev = missing[i]; continue; }
+    ranges.push(start === prev ? `${start}` : `${start}..${prev}`);
+    start = prev = missing[i];
+  }
+  ranges.push(start === prev ? `${start}` : `${start}..${prev}`);
+  return ranges.length > 6 ? `${ranges.slice(0, 6).join(", ")} (+${ranges.length - 6} more)` : ranges.join(", ");
+}
+
+export function parseImageWithMeta(buf) {
   const u8 = new Uint8Array(buf);
   const first = u8.find(b => b > 0x20);
   if (first === 0x7b) { // JSON reply of the vendor server
     const j = JSON.parse(new TextDecoder().decode(u8));
+    if (!j || typeof j !== "object" || Array.isArray(j)) throw new Error("server JSON must be an object");
     if (!j.success) throw new Error(`server JSON reports failure: ${j.msg}`);
-    return j.hex.map(h => new Uint8Array(h.match(/../g).map(x => parseInt(x, 16))));
+    if (!Array.isArray(j.hex) || !j.hex.length) throw new Error("server JSON has no hex pages");
+    const pages = j.hex.map((h, i) => parseHexPage(h, i));
+    const decl = extractDeclaredTotal(j);
+    return {
+      format: "json",
+      pages,
+      declaredTotal: decl.declaredTotal,
+      declaredInvalid: decl.declaredInvalid,
+      declaredProblems: decl.problems,
+    };
   }
   if (u8.length % PAGE) throw new Error(`file size ${u8.length} is not a multiple of ${PAGE}`);
   const out = [];
   for (let i = 0; i < u8.length; i += PAGE) out.push(u8.slice(i, i + PAGE));
-  return out;
+  return { format: "binary", pages: out, declaredTotal: null, declaredInvalid: false, declaredProblems: [] };
+}
+
+export function parseImage(buf) {
+  return parseImageWithMeta(buf).pages;
 }
 
 export function checkPages(p) {
   const problems = [];
   if (!p.length) return ["image has no pages"];
   if (p.length > MAX_PAGES) problems.push(`${p.length} pages is more than the slot holds (${MAX_PAGES})`);
+  const seen = new Map();
   p.forEach((pg, i) => {
     if (pg.length !== PAGE) problems.push(`page ${i}: ${pg.length} bytes, expected ${PAGE}`);
-    else if (((pg[0] << 8) | pg[1]) !== i) problems.push(`page ${i}: index field is ${(pg[0] << 8) | pg[1]}`);
+    else {
+      const idx = (pg[0] << 8) | pg[1];
+      if (seen.has(idx)) problems.push(`page ${i}: duplicate or conflicting page index ${idx} (first at entry ${seen.get(idx)})`);
+      else seen.set(idx, i);
+      if (idx !== i) problems.push(`page ${i}: index field is ${idx}`);
+    }
   });
   const counts = new Uint32Array(256);
   let total = 0;
@@ -128,19 +212,106 @@ export function contains(p, text) {
 
 export const sha256hex = async buf => lhex(new Uint8Array(await crypto.subtle.digest("SHA-256", buf)));
 
-// Parse and check an image. Returns {pages (null if rejected), problems, lines, sha}. Throws on a parse error.
+// Parse and check an image. Separates file acquisition, build ID (full SHA-256), structure, completeness, and device compatibility.
 export async function inspectImage(buf, source) {
-  const p = parseImage(buf);
+  const meta = parseImageWithMeta(buf);
+  const p = meta.pages;
   const sha = await sha256hex(buf);
-  const problems = checkPages(p);
+  const structuralProblems = checkPages(p);
+  const seenIdx = new Set();
+  for (const pg of p) if (pg.length === PAGE) seenIdx.add((pg[0] << 8) | pg[1]);
+
+  const completenessProblems = [...meta.declaredProblems];
+  if (meta.format === "json" && !meta.declaredInvalid && meta.declaredTotal != null) {
+    const total = meta.declaredTotal;
+    if (!seenIdx.has(0)) completenessProblems.push("start page index 0 is missing");
+    const outOfRange = [...seenIdx].filter(idx => idx >= total);
+    if (outOfRange.length) completenessProblems.push(`page index out of declared range 0..${total - 1}: ${outOfRange.slice(0, 6).join(", ")}`);
+    const missing = [];
+    for (let idx = 0; idx < total; idx++) if (!seenIdx.has(idx)) missing.push(idx);
+    if (missing.length) completenessProblems.push(`missing pages (${missing.length}/${total}): ${formatMissingRanges(missing)}`);
+    if (seenIdx.size !== total) completenessProblems.push(`unique pages ${seenIdx.size} != declared total ${total}`);
+    else if (p.length !== total) completenessProblems.push(`page entry count ${p.length} != declared total ${total}`);
+  }
+
+  const knownLabel = KNOWN_IMAGES[sha] || null;
+  const buildId = BUILD_IDS_BY_SHA[sha] || null;
+  const buildStatus = knownLabel ? "known" : "unknown";
+  const requiresPassphrase = sha === ORIGINAL_SHA;
+  const structureStatus = structuralProblems.length ? "rejected" : "ok";
+  let completenessStatus;
+  if (meta.format === "json") {
+    if (meta.declaredInvalid || completenessProblems.length) completenessStatus = "incomplete";
+    else if (meta.declaredTotal == null) completenessStatus = "unverified";
+    else if (structuralProblems.length) completenessStatus = "rejected";
+    else completenessStatus = "complete";
+  } else {
+    completenessStatus = structuralProblems.length ? "rejected" : "binary_checked";
+  }
+
+  // Structural/hash verification never proves compatibility with a physical module (e.g. V1.0.00 / V4.1.60 / V4.1.50).
+  const compatibilityStatus = "unverified";
+  const problems = [...structuralProblems, ...completenessProblems];
+  const parseAllowed = meta.format === "json"
+    ? (problems.length === 0 && completenessStatus === "complete")
+    : (problems.length === 0 && completenessStatus === "binary_checked");
+  // Parsing pages or matching a JSON self-declared total never substitutes for full SHA-256 build identification.
+  const flashAllowed = parseAllowed && buildStatus === "known";
+  const warnings = [];
+  if (completenessStatus === "unverified") {
+    warnings.push("completeness unverified: JSON does not declare total page count; flashing and arming are disabled");
+  }
+  if (parseAllowed && buildStatus !== "known") {
+    warnings.push("build unverified: full SHA-256 does not match any known build; flashing and arming are disabled");
+  }
+  if (requiresPassphrase) {
+    warnings.push("original backdoor build requires passphrase verification on all load paths");
+  }
+
+  const completenessLine = meta.format === "json"
+    ? (completenessStatus === "complete"
+      ? `completeness: complete (${seenIdx.size}/${meta.declaredTotal} declared)`
+      : completenessStatus === "incomplete"
+        ? `completeness: incomplete (${seenIdx.size}/${meta.declaredTotal ?? "invalid"} declared)`
+        : completenessStatus === "unverified"
+          ? `completeness: unverified (JSON has no declared total page count; ${seenIdx.size} page(s) present)`
+          : "completeness: rejected")
+    : (completenessStatus === "binary_checked"
+      ? `completeness: binary transport format (${p.length} pages; total count not self-declared)`
+      : "completeness: rejected");
+
   const lines = [
     `source: ${source}`,
+    `format: ${meta.format}`,
     `pages: ${p.length}  payload: ${p.length * PAYLOAD} bytes`,
     `sha256: ${sha}`,
-    KNOWN_IMAGES[sha] ? `known image: ${KNOWN_IMAGES[sha]}` : "unknown image (not a build this page knows)",
+    knownLabel ? `known image: ${knownLabel}` : "unknown image (not a build this page knows; not verified as V4.1.60/V4.1.50)",
     `contains "TSL6": ${contains(p, "TSL6")}   contains "CH32V20x_BLE_LIB": ${contains(p, "CH32V20x_BLE_LIB")}`,
+    `file structure: ${structureStatus === "ok" ? "OK" : "REJECTED"}`,
+    completenessLine,
+    `flash permission: ${flashAllowed ? (requiresPassphrase ? "requires passphrase" : "allowed (known build)") : "blocked"}`,
+    "device compatibility: unverified",
   ];
-  return { pages: problems.length ? null : p, problems, lines, sha };
+  return {
+    pages: parseAllowed ? p : null,
+    format: meta.format,
+    fileStatus: "loaded",
+    buildId,
+    buildStatus,
+    buildLabel: knownLabel,
+    requiresPassphrase,
+    structureStatus,
+    completenessStatus,
+    compatibilityStatus,
+    declaredTotal: meta.declaredTotal,
+    uniquePages: seenIdx.size,
+    parseAllowed,
+    flashAllowed,
+    problems,
+    warnings,
+    lines,
+    sha,
+  };
 }
 
 export async function origPassOk(pass) {
@@ -153,15 +324,27 @@ export async function origPassOk(pass) {
 // Fetch helpers. fetchFn is injectable for tests.
 async function fetchKnown(url, want, name, fetchFn) {
   const r = await fetchFn(url, { cache: "no-store" });
-  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  if (!r.ok) {
+    const err = new Error(`HTTP ${r.status}`);
+    err.status = r.status;
+    err.url = url;
+    if (r.status === 404) err.code = "LOCAL_FILE_MISSING";
+    else if (r.status === 422) err.code = "LOCAL_CACHE_CORRUPT";
+    throw err;
+  }
   const buf = await r.arrayBuffer();
   const sha = await sha256hex(buf);
-  if (sha !== want) throw new Error(`hash ${sha.slice(0, 16)}... is not the ${name}`);
+  if (sha !== want) {
+    const err = new Error(`full SHA-256 mismatch (got ${sha}, expected ${want}) for ${name}`);
+    err.code = "BUILD_HASH_MISMATCH";
+    throw err;
+  }
   return { buf, url };
 }
 export const fetchSecured = (fetchFn = fetch) => fetchKnown(SECURED_URL, SECURED_SHA, "secured build", fetchFn);
 export const fetchPrompt = (fetchFn = fetch) => fetchKnown(PROMPT_URL, PROMPT_SHA, "prompt build", fetchFn);
 export const fetchPromptV1 = (fetchFn = fetch) => fetchKnown(PROMPT_V1_URL, PROMPT_V1_SHA, "prompt build v1", fetchFn);
+export const fetchPromptV1Seat4b = (fetchFn = fetch) => fetchKnown(PROMPT_V1_SEAT4B_URL, PROMPT_V1_SEAT4B_SHA, "prompt build v1 + seat 4B", fetchFn);
 export async function fetchStock(log, fetchFn = fetch) {
   for (const url of DUMP_URLS) {
     try {
@@ -184,8 +367,10 @@ function fallbackChunk(link, why) {
 
 // Bootloader update: 0x55 prepare, 0x53 start, 0x57 per page, 0x45 finish.
 // The caller checks that the module is in boot mode. onPage(done, total, seconds) reports progress.
+// onPrepareOk(info) reports prepare confirmation separately from firmware page writes.
 export async function flashPages(link, pages, uid, {
   onPage = () => {},
+  onPrepareOk = () => {},
   now = () => performance.now(),
   prepareTimeoutMs = 2000,
   prepareTries = 3,
@@ -194,9 +379,15 @@ export async function flashPages(link, pages, uid, {
   const arg = bootArg(uid);
   const supportsDiag = !!(link && typeof link.on === "function" && "lastRequestDiag" in link);
 
-  let r;
+  // Other completed requests can replace link.lastRequestDiag. Prefer the
+  // diagnostics that belong to this request, without changing the wire format.
+  let r, currentDiag;
+  const prepareSession = link._sessionId;
   try {
-    r = await link.request(0x55, arg, { timeout: prepareTimeoutMs, tries: prepareTries });
+    r = await link.request(0x55, arg, {
+      timeout: prepareTimeoutMs, tries: prepareTries,
+      onDiagnostic: d => { currentDiag = d; },
+    });
   } catch (e) {
     const code = e.code === FLASH_ERRORS.BLE_DISCONNECTED || link.connected === false
       ? FLASH_ERRORS.BLE_DISCONNECTED
@@ -204,7 +395,11 @@ export async function flashPages(link, pages, uid, {
     throw makeFlashError(code, `[${code}] 0x55 prepare failed: ${e.message}`, e.diagnostics || link.lastRequestDiag || null);
   }
 
-  const diag = supportsDiag ? link.lastRequestDiag : null;
+  const diag = currentDiag ?? (supportsDiag ? link.lastRequestDiag : null);
+  if (r && (link.connected === false || (prepareSession != null &&
+      (link._sessionId !== prepareSession || link._sessionClosed)))) {
+    throw makeFlashError(FLASH_ERRORS.BLE_DISCONNECTED, "Prepare session ended before confirmation", diag);
+  }
   if (r === null) {
     if ((diag && diag.errorCode === FLASH_ERRORS.BLE_DISCONNECTED) || link.connected === false) {
       throw makeFlashError(FLASH_ERRORS.BLE_DISCONNECTED, "[BLE_DISCONNECTED] 0x55 prepare failed: BLE link disconnected while waiting for reply", diag);
@@ -228,9 +423,12 @@ export async function flashPages(link, pages, uid, {
       });
     }
     if (diag && diag.lateResponse) {
+      const afterFinal = diag.lateDelayAfterFinalTimeoutMs ?? diag.lateDelayAfterTimeoutMs;
+      const afterFirst = diag.lateDelayAfterFirstTimeoutMs ?? diag.lateDelayAfterTimeoutMs;
+      const originNote = diag.txOriginAttribution === "ambiguous_after_retry" ? "; original TX attempt unconfirmed" : "";
       throw makeFlashError(
         FLASH_ERRORS.PREPARE_LATE_RESPONSE,
-        `[PREPARE_LATE_RESPONSE] 0x55 prepare failed: late reply (${diag.latePayloadHex || "empty"}) arrived +${diag.lateDelayAfterTimeoutMs} ms after timeout`,
+        `[PREPARE_LATE_RESPONSE] 0x55 prepare failed: late reply (${diag.latePayloadHex || "empty"}) arrived +${afterFinal} ms after final timeout (+${afterFirst} ms after first timeout${originNote}); not retroactively accepted`,
         diag
       );
     }
@@ -254,7 +452,34 @@ export async function flashPages(link, pages, uid, {
       diag
     );
   }
-  link.log("0x55 prepare: OK", "ok");
+  if (diag && (
+    diag.contaminatedByPriorRequest ||
+    diag.framePredatedRequest ||
+    diag.txOriginAttribution === "ambiguous_prior_request" ||
+    diag.txOriginAttribution === "prior_attempt_late_reply"
+  )) {
+    const why = diag.txOriginAttribution === "prior_attempt_late_reply"
+      ? "reply arrived before retry write completion (origin unconfirmed)"
+      : diag.framePredatedRequest
+        ? "first byte of assembled reply arrived before this prepare request started"
+        : (diag.framePredatedAttempt || diag.replyPredatedFinalWrite) && !diag.priorTimedOutRequestIds?.length
+          ? "reply began before the final request chunk was submitted"
+          : `prior timed-out 0x55 request(s) [${(diag.priorTimedOutRequestIds || []).join(",")}] remain unresolved on this session (protocol lacks request ID)`;
+    throw makeFlashError(
+      FLASH_ERRORS.PREPARE_AMBIGUOUS_RESPONSE,
+      `[PREPARE_AMBIGUOUS_RESPONSE] 0x55 prepare aborted: cannot confirm reply belongs to current request (${why}); reconnect before retrying`,
+      diag
+    );
+  }
+  if (diag && (diag.txOriginAttribution === "same_request_retry_attempt_ambiguous" || diag.txOriginAttribution === "ambiguous_after_retry")) {
+    link.log(
+      `0x55 prepare: OK (reply received during retry attempt ${diag.receivedDuringAttempt}/${diag.maxTries} of this request after timeout on attempt(s) ${diag.priorTimedOutAttempts.join(",")}; TX attempt index unconfirmed because protocol lacks sequence ID)`,
+      "warn"
+    );
+  } else {
+    link.log("0x55 prepare: OK", "ok");
+  }
+  onPrepareOk({ reply: r, diagnostics: diag });
 
   r = await link.request(0x53, arg, { timeout: 3000, tries: 3 });
   if (r === null || (r.payload.length && r.payload[0] === 0xff)) throw new Error(`0x53 start failed (reply ${r ? lhex(r.payload) : "none"})`);

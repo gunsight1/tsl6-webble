@@ -703,19 +703,36 @@ await scenario("update-iphone-old-firmware", "mock=h2&nootaw", { userAgent: IPHO
   assert.equal(await page.locator(".dlg").count(), 0, "no send dialog");
 });
 
-await scenario("update-cut-write-steps-down", "mock=h2&cut=200", {}, async page => {
+const LINUX_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
+const MAC_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
+
+await scenario("update-cut-write-steps-down", "mock=h2&cut=200", { userAgent: LINUX_UA }, async page => {
   await connect(page);
   await openTool(page, "boardfw");
   await page.setInputFiles("[data-id=bfw-file]", BIN);
   await page.waitForFunction(() => !document.querySelector("[data-id=bfw-start]").disabled);
+  assert.equal(await page.evaluate(async () => (await import("/app/app.js")).S.link.chunk), 240, "Linux UA starts at 240 bytes");
   await page.click("[data-id=bfw-start]");
   await dlgOk(page);
   await page.waitForFunction(() => /The update stopped/.test(document.querySelector("[data-id=bfw-msg]").textContent), null, { timeout: 30000 });
   assert.match(await text(page, "[data-id=bfw-msg]"), /cut a write of 240 bytes.*keeps its old image.*now writes 180 bytes/s);
+  assert.equal(await page.evaluate(async () => (await import("/app/app.js")).S.link.chunk), 180, "stepped down to 180 bytes after cut");
   await page.waitForFunction(() => !document.querySelector("[data-id=bfw-start]").disabled, null, { timeout: 8000 });
   await page.click("[data-id=bfw-start]");
   await dlgOk(page);
   await page.waitForFunction(() => /The new image runs/.test(document.querySelector("[data-id=bfw-msg]").textContent), null, { timeout: 90000 });
+});
+
+await scenario("update-cut-write-mac-fits", "mock=h2&cut=200", { userAgent: MAC_UA }, async page => {
+  await connect(page);
+  await openTool(page, "boardfw");
+  await page.setInputFiles("[data-id=bfw-file]", BIN);
+  await page.waitForFunction(() => !document.querySelector("[data-id=bfw-start]").disabled);
+  assert.equal(await page.evaluate(async () => (await import("/app/app.js")).S.link.chunk), 180, "macOS UA starts at 180 bytes");
+  await page.click("[data-id=bfw-start]");
+  await dlgOk(page);
+  await page.waitForFunction(() => /The new image runs/.test(document.querySelector("[data-id=bfw-msg]").textContent), null, { timeout: 90000 });
+  assert.equal(await page.evaluate(async () => (await import("/app/app.js")).S.link.chunk), 180, "no further step-down on macOS");
 });
 
 await scenario("t2can-refuses-other-boards-and-warns-on-can-change", "mock=h2&board=lilygo-t2can&noengine", {}, async page => {

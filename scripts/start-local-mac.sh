@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# macOS M1 (Apple Silicon) local launch script for TSL6 WebBLE v2.6
+# macOS M1 (Apple Silicon) local launch script for TSL6 WebBLE v2.10
 # Serves public/ on http://127.0.0.1:8080 without external network access.
 
 set -euo pipefail
@@ -15,5 +15,5 @@ if ! command -v node >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "Starting TSL6 WebBLE v2.6 localhost server on http://127.0.0.1:${PORT} ..."
+echo "Starting TSL6 WebBLE v2.10 localhost server on http://127.0.0.1:${PORT} ..."
 PORT="${PORT}" exec node "${SCRIPT_DIR}/dev-server.mjs"
